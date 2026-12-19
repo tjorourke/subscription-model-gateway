@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke test of the running stack: each backend through the bridge, the
-# virtual tiers and the grok alias through agentgateway, streaming, the UI and the
+# Claude profiles (/claude/primary, /claude/secondary and their status), the virtual tiers and the grok alias through agentgateway, streaming, the UI and the
 # model list.
 # Prints one PASS/FAIL line per check and exits non-zero if any check failed.
 #
@@ -27,8 +27,10 @@ body="$tmp/body"
 
 passed=0
 failed=0
+skipped=0
 pass() { passed=$((passed + 1)); echo "PASS  $1"; }
 fail() { failed=$((failed + 1)); echo "FAIL  $1"; }
+skip() { skipped=$((skipped + 1)); echo "SKIP  $1"; }
 
 # http_code <curl arguments...>: writes the response body to $body, prints the status
 # code ("000" when there was no HTTP answer at all).
@@ -83,18 +85,49 @@ backend_of() {
 # check_chat <label> <url> <model> [backend]: HTTP 200 and non-empty content. With
 # "backend" the PASS line also says which backend the returned model belongs to.
 check_chat() {
-  local label="$1" url="$2" model="$3" code returned
-  code="$(http_code -H 'Content-Type: application/json' -d "$(json_payload "$model")" "$url")"
+  local code
+  code="$(http_code -H 'Content-Type: application/json' -d "$(json_payload "$3")" "$2")"
+  report_chat "$1" "$code" "${4:-}"
+}
+
+# report_chat <label> <code> [backend]: the PASS/FAIL line for the answer in $body.
+report_chat() {
+  local label="$1" code="$2" returned
   if [ "$code" != "200" ]; then
     fail "$label: HTTP $code$(error_code)"
   elif returned="$(completion_model)"; then
-    if [ "${4:-}" = "backend" ]; then
+    if [ "${3:-}" = "backend" ]; then
       pass "$label: HTTP 200, answered by backend model: $returned ($(backend_of "$returned"))"
     else
       pass "$label: HTTP 200, returned model: $returned"
     fi
   else
     fail "$label: HTTP 200 but the content was empty or unreadable"
+  fi
+}
+
+# raw_error_code: the bare error code in $body, or nothing.
+raw_error_code() {
+  node -e '
+    try {
+      const error = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).error;
+      if (error && error.code) process.stdout.write(String(error.code));
+    } catch {}
+  ' "$body" 2>/dev/null
+}
+
+# check_profile_chat <profile> <model>: like check_chat on /claude/<profile>, but a
+# profile that is not configured, or that its usage gate has closed, is a SKIP.
+check_profile_chat() {
+  local label="bridge claude/$1 $2" url="$bridge/claude/$1/v1/chat/completions" code err
+  code="$(http_code -H 'Content-Type: application/json' -d "$(json_payload "$2")" "$url")"
+  err="$(raw_error_code)"
+  if [ "$code" = "503" ] && [ "$err" = "claude_profile_not_configured" ]; then
+    skip "$label: profile \"$1\" is not configured in claude-profiles.json"
+  elif [ "$code" = "503" ] && [ "$err" = "claude_profile_gated" ]; then
+    skip "$label: profile \"$1\" is closed by its usage gate (claude_profile_gated)"
+  else
+    report_chat "$label" "$code"
   fi
 }
 
@@ -110,6 +143,23 @@ done
 for model in claude-opus claude-sonnet; do
   check_chat "bridge $model" "$bridge/claude/v1/chat/completions" "$model"
 done
+# Claude profiles: the first profile is primary when there is no profiles file.
+for model in claude-opus claude-sonnet; do
+  check_profile_chat primary "$model"
+  check_profile_chat secondary "$model"
+done
+code="$(http_code "$bridge/claude/profiles/status")"
+if [ "$code" != "200" ]; then
+  fail "GET $bridge/claude/profiles/status: HTTP $code$(error_code)"
+elif summary="$(node -e '
+    const list = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).profiles;
+    if (!Array.isArray(list) || list.length === 0 || !list.every((p) => typeof p.name === "string" && typeof p.open === "boolean")) process.exit(1);
+    process.stdout.write(list.map((p) => `${p.name}=${p.open ? "open" : `closed(${p.reason})`}${p.gated ? ` 5h:${p.fiveHourPct ?? "?"}% 7d:${p.sevenDayPct ?? "?"}%` : ""}`).join(", "));
+  ' "$body" 2>/dev/null)"; then
+  pass "GET $bridge/claude/profiles/status: $summary"
+else
+  fail "GET $bridge/claude/profiles/status: HTTP 200 but the answer was unreadable"
+fi
 check_chat "bridge codex-astra" "$bridge/codex/v1/chat/completions" "codex-astra"
 for model in grok-web-expert grok-web-fast; do
   check_chat "bridge $model" "$bridge/grok/v1/chat/completions" "$model"
@@ -173,5 +223,5 @@ else
 fi
 
 echo
-echo "$passed passed, $failed failed"
+echo "$passed passed, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]

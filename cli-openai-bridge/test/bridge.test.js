@@ -23,6 +23,8 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 const FAKE_ENV = {
   GEMINI_WEB_BIN: FAKE, CLAUDE_BIN: FAKE, CODEX_BIN: FAKE, GROK_WEB_BIN: FAKE_GROK,
   BRIDGE_CAPS_STATE: path.join(TMP, 'default-caps.json'),
+  // No profiles file: the zero-config single profile, never the user's own file.
+  CLAUDE_PROFILES_FILE: path.join(TMP, 'no-such-claude-profiles.json'),
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

@@ -11,6 +11,7 @@ import { complete, terminateActive } from './cli.js';
 import { HttpError, badRequest, notFound, rateLimited, unavailable } from './errors.js';
 import { Limiter, QueueFullError } from './limiter.js';
 import { MODELS, PROVIDERS, listModels, resolveModel } from './models.js';
+import { Profiles } from './profiles.js';
 import { buildPrompt } from './prompt.js';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -67,9 +68,10 @@ function sendJson(res, status, body) {
  *   env    environment to read settings from (default process.env)
  *   run    low-level CLI runner, see runCli in cli.js (inject a fake in tests)
  *   log    function receiving one line per request (default console.log)
- *   now    clock used for caps (default Date.now)
+ *   now    clock used for caps and the Claude usage gate (default Date.now)
+ *   poll   Claude usage poller, see pollUsage in profiles.js (inject a fake in tests)
  */
-export function createApp({ env = process.env, run, log = console.log, now = Date.now } = {}) {
+export function createApp({ env = process.env, run, log = console.log, now = Date.now, poll } = {}) {
   const timeoutMs = intEnv(env.BRIDGE_TIMEOUT_MS, 120_000);
   const caps = new Caps(env.BRIDGE_CAPS, {
     now,
@@ -85,6 +87,8 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
   };
   const capExceeded = (model) => rateLimited(`Local cap for model "${model}" has been reached`, 'local_cap_exceeded');
   const created = Math.floor(Date.now() / 1000);
+  // Claude account profiles and their usage gates (see profiles.js).
+  const profiles = new Profiles({ env, now, log, ...(poll ? { poll } : {}) });
 
   function modelList(provider) {
     return {
@@ -93,7 +97,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     };
   }
 
-  async function chat(req, res, provider, ctx) {
+  async function chat(req, res, provider, ctx, profileName) {
     const raw = await readBody(req);
     let body;
     try {
@@ -114,6 +118,21 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     ctx.model = requested === model ? model : `${requested}->${model}`;
     const prompt = buildPrompt(body.messages);
 
+    // Every Claude model runs under a profile: the named one, or the first for /claude/v1
+    // and /v1. The gate is checked here (waiting for a first usage reading if there is
+    // none yet) and again just before the CLI starts.
+    let profile = null;
+    let cliOptions = {};
+    if (MODELS[model].provider === 'claude') {
+      profile = profiles.resolve(profileName);
+      await profiles.admit(profile);
+      cliOptions = {
+        childEnv: profiles.childEnv(profile),
+        // Gated profiles use stream-json so that rate_limit_event lines can be seen.
+        claude: profile.gated ? { stream: true, onRateLimit: (info) => profiles.onRateLimit(profile, info) } : {},
+      };
+    }
+
     // Early answer only: the cap slot itself is taken just before the CLI is dispatched.
     if (!caps.available(model)) throw capExceeded(model);
 
@@ -132,8 +151,9 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
         if (remaining <= 0) {
           throw unavailable('The request waited in the bridge queue for too long, try again later', 'bridge_busy');
         }
+        if (profile) profiles.check(profile);
         if (!caps.tryAcquire(model)) throw capExceeded(model);
-        return complete({ model, prompt, env, timeoutMs: remaining, signal: abort.signal, run });
+        return complete({ model, prompt, env, timeoutMs: remaining, signal: abort.signal, run, ...cliOptions });
       }, abort.signal);
     } catch (error) {
       if (error instanceof QueueFullError) {
@@ -185,17 +205,31 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
       return sendJson(res, 200, { status: 'ok', models: listModels() });
     }
 
-    const match = /^(?:\/([^/]+))?\/v1\/(models|chat\/completions)$/.exec(pathname);
+    if (pathname === '/claude/profiles/status') {
+      if (req.method !== 'GET') throw methodNotAllowed();
+      const status = profiles.status();
+      if (!status) throw unavailable('The Claude profiles file is invalid; see the bridge log', 'claude_profiles_invalid');
+      return sendJson(res, 200, { profiles: status });
+    }
+
+    // /claude/<profile>/v1/...: a named Claude profile.
+    const named = /^\/claude\/([^/]+)\/v1\/(models|chat\/completions)$/.exec(pathname);
+    const match = named ? [named[0], 'claude', named[2]] : /^(?:\/([^/]+))?\/v1\/(models|chat\/completions)$/.exec(pathname);
     if (!match || (match[1] !== undefined && !PROVIDERS.includes(match[1]))) {
       throw notFound(`Unknown path: ${req.method} ${pathname}`, 'not_found');
     }
     const [, provider, endpoint] = match;
+    const profileName = named ? named[1] : undefined;
     if (endpoint === 'models') {
       if (req.method !== 'GET') throw methodNotAllowed();
+      // Unknown profile or invalid profiles file: 503, as for chat.
+      if (provider === 'claude') profiles.resolve(profileName);
       return sendJson(res, 200, modelList(provider));
     }
     if (req.method !== 'POST') throw methodNotAllowed();
-    return chat(req, res, provider, ctx);
+    // Settle the profile before reading the body, so an unknown one fails fast.
+    if (provider === 'claude') profiles.resolve(profileName);
+    return chat(req, res, provider, ctx, profileName);
   }
 
   const methodNotAllowed = () =>
@@ -226,12 +260,13 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
   }
 
   const server = http.createServer(handler);
+  server.on('close', () => profiles.stop());
   // agentgateway keeps connections to the bridge pooled. Node's default keep-alive
   // timeout of 5 s could close one just as it is reused, which the gateway would see
   // as a failed attempt. headersTimeout has to stay above keepAliveTimeout.
   server.keepAliveTimeout = 120_000;
   server.headersTimeout = 125_000;
-  return { handler, server };
+  return { handler, server, profiles };
 }
 
 export function start(env = process.env) {

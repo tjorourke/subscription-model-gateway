@@ -38,6 +38,30 @@
             "output": "0"
           }
         },
+        "claude-primary-opus": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
+        "claude-primary-sonnet": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
+        "claude-secondary-opus": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
+        "claude-secondary-sonnet": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
         "codex-astra": {
           "rates": {
             "input": "0",

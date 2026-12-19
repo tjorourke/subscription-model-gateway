@@ -25,8 +25,11 @@ curl -s http://127.0.0.1:18780/v1/chat/completions \
 | GET | `/<provider>/v1/models` | Models of one provider |
 | POST | `/v1/chat/completions` | `model` is required |
 | POST | `/<provider>/v1/chat/completions` | `model` is optional, see below |
+| GET | `/claude/<profile>/v1/models` | Claude models, for a configured Claude profile |
+| POST | `/claude/<profile>/v1/chat/completions` | As `/claude/v1/...`, run under that profile's account |
+| GET | `/claude/profiles/status` | Read-only state of every Claude profile and its usage gate |
 
-`<provider>` is `gemini`, `claude`, `codex` or `grok`.
+`<provider>` is `gemini`, `claude`, `codex` or `grok`. `<profile>` is the name of a Claude profile (see [Claude profiles](#claude-profiles-and-the-usage-gate)); `/claude/v1/...`, and `claude-*` models on `/v1/...`, use the first profile.
 
 With `"stream": true` the reply is sent as server-sent events: one chunk holding the full text, one final chunk with `finish_reason: "stop"`, then `data: [DONE]`. The CLI has always finished by then, so errors are returned as ordinary JSON with a non-200 status, never as SSE.
 
@@ -72,6 +75,48 @@ Using a provider path with a model of a different provider returns 400. The tier
 - `grok-web` is called with `--model Expert` or `--model Fast` on every request, because the model chosen in the grok.com picker persists in the browser profile between prompts, and with `--json --timeout 100`. Its JSON is `{"ok":true,"response":"...","model":"...","durationMs":N}` or `{"ok":false,"error":"<code>","reason":"..."}`. `model` is the picker label that `grok-web` read from the page (the requested name when it could not be read); if it names another model the bridge answers 503 `grok_model_mismatch`.
 - Token usage is taken from the CLI output when present (claude), otherwise it is reported as zeros.
 
+## Claude profiles and the usage gate
+
+A Claude profile is one Claude account, identified by the config directory its login lives in. Profiles are read from `CLAUDE_PROFILES_FILE` (default `~/.config/agentgateway/claude-profiles.json`; a leading `~` is expanded). `../claude-profiles.example.json` is an example:
+
+```json
+{"profiles":[
+  {"name":"primary","configDir":"~/.claude"},
+  {"name":"secondary","configDir":"~/.claude-secondary","maxUsagePct":85,"blockOverage":true,"pollIntervalSec":600}
+]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Required. Matches `^[a-z0-9][a-z0-9-]*$`, unique. `profiles` and `v1` are reserved |
+| `configDir` | Required. The account's Claude config directory; the CLI runs with `CLAUDE_CONFIG_DIR` set to it (expanded). Sign in once with `CLAUDE_CONFIG_DIR=~/.claude-secondary claude` |
+| `maxUsagePct` | Optional, 0 to 100. Turns on the usage gate for this profile |
+| `blockOverage` | Optional, default `true` when `maxUsagePct` is set. Close the profile when a live request reports overage use |
+| `pollIntervalSec` | Optional, positive, default 600. How often the usage is polled |
+
+- No file: a single ungated profile `primary` and the CLI runs with the bridge's environment unchanged, exactly as without profiles.
+- A profile whose `configDir` is the CLI's default `~/.claude` runs without `CLAUDE_CONFIG_DIR` (it is removed rather than set), because Claude Code may key its global config file and stored login on whether the variable is set at all; setting it to the default could hide an existing login.
+- An invalid file (bad JSON, unknown keys, a bad name or value, `blockOverage` or `pollIntervalSec` without `maxUsagePct`) is logged in one line, without its contents, and every Claude route (`/claude/...`, and `claude-*` models on `/v1/...`) answers 503 `claude_profiles_invalid` until it is fixed. The bridge fails closed instead of quietly using the default account, and agentgateway fails over.
+- The file is checked on every Claude request and re-read when its mtime, size or inode changes, so edits need no restart. A profile whose settings did not change keeps its usage reading.
+- `/claude/<name>/...` for a name that is not configured answers 503 `claude_profile_not_configured`, so agentgateway fails over past it.
+
+### Usage gate
+
+For a profile with `maxUsagePct`, the bridge reads the account's usage without a model call: it starts `claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config` with the profile's `CLAUDE_CONFIG_DIR` in an empty scratch directory and its own process group, writes an `initialize` and a `get_usage` control request (`skip_behaviors: true`) to stdin, and stops the process group (SIGTERM, then SIGKILL) as soon as the `get_usage` answer arrives, or after `CLAUDE_USAGE_TIMEOUT_MS`. It polls at start-up, every `pollIntervalSec` (60 seconds after a failed poll, if that is sooner), and on the first request when there is no result yet; only one poll per profile runs at a time.
+
+The profile is open only if all of these hold; otherwise its requests get 503 before the CLI runs:
+
+| Condition | Error code when it fails |
+| --- | --- |
+| The latest poll succeeded: the control response arrived in time, `rate_limits_available` is `true`, and `rate_limits.five_hour.utilization` and `rate_limits.seven_day.utilization` are numbers (0 to 100). Any other shape counts as a failure, since `get_usage` is experimental | `claude_usage_unavailable` |
+| The last good reading is at most `max(3 x pollIntervalSec, 1800)` seconds old | `claude_usage_unavailable` |
+| Five-hour and seven-day utilization are both below `maxUsagePct` | `claude_profile_gated` |
+| With `blockOverage`: no live request of this profile has reported `isUsingOverage: true` since the last poll that showed usage under the cap | `claude_profile_gated` |
+
+Requests of a gated profile run with `--output-format stream-json --verbose` instead of `--output-format json`, so the bridge can read the `rate_limit_event` lines (`rate_limit_info.isUsingOverage`) next to the result. The request that reports overage still gets its answer; the profile closes for the requests after it and stays closed until a poll that started after the trip shows both windows under the cap. The live event's `unifiedWindows` values are fractions (0 to 1) and are not used. Ungated profiles keep `--output-format json` and are never blocked. The gate is checked before a request is queued and again just before its CLI starts. The model list (`/claude/<name>/v1/models`) is not gated.
+
+`GET /claude/profiles/status` answers `{"profiles":[...]}` with, per profile: `name`, `gated`, `maxUsagePct`, `open`, `reason` (the error code a request would get, or null), `detail`, `fiveHourPct`, `sevenDayPct`, `overage` (`blocked`, `extraUsageEnabled` from `rate_limits.extra_usage.is_enabled`, `inUse`), `lastPolledAt`, `lastPollOk` and `lastGoodReadingAt`. It contains no paths, emails, account ids or tokens, never starts a poll, and answers 503 `claude_profiles_invalid` when the file is invalid. The bridge also logs one line whenever a gated profile opens or closes.
+
 ## Environment variables
 
 | Variable | Default | Meaning |
@@ -86,6 +131,8 @@ Using a provider path with a model of a different provider returns 400. The tier
 | `BRIDGE_CAPS_STATE` | `~/.cli-openai-bridge/caps.json` | State file for the caps |
 | `GEMINI_WEB_BIN` | `gemini-web` | Binary name or path, resolved via `PATH` |
 | `CLAUDE_BIN` | `claude` | Binary name or path |
+| `CLAUDE_PROFILES_FILE` | `~/.config/agentgateway/claude-profiles.json` | Claude profiles, see above. Missing file: one ungated profile `primary` |
+| `CLAUDE_USAGE_TIMEOUT_MS` | `30000` | Time limit of one usage poll |
 | `CODEX_BIN` | `codex` | Binary name or path |
 | `GROK_WEB_BIN` | `grok-web` | Binary name or path, resolved via `PATH` |
 
@@ -105,7 +152,7 @@ Errors use the OpenAI shape `{"error":{"message":"...","type":"...","code":"..."
 | 404 | Unknown path, or unknown model (`code: "model_not_found"`) |
 | 405 | Wrong method on a known path |
 | 429 | The CLI reported a rate limit, quota or usage limit, or a local cap was exceeded |
-| 503 | Not signed in, binary missing, timeout, browser launch failure, too much output (`cli_output_too_large`), full queue or deadline passed while queued (`bridge_busy`), wrong Gemini model (`gemini_model_mismatch`), wrong Grok model (`grok_model_mismatch`), grok.com needing a new login (`grok_relogin_required`) or any other CLI failure |
+| 503 | Claude profile not configured (`claude_profile_not_configured`), closed by its usage gate (`claude_profile_gated`, `claude_usage_unavailable`) or an invalid profiles file (`claude_profiles_invalid`); not signed in, binary missing, timeout, browser launch failure, too much output (`cli_output_too_large`), full queue or deadline passed while queued (`bridge_busy`), wrong Gemini model (`gemini_model_mismatch`), wrong Grok model (`grok_model_mismatch`), grok.com needing a new login (`grok_relogin_required`) or any other CLI failure |
 
 A failure is classified as 429 only from the CLI's stderr and from structured error fields of its JSON (the `result` of a `claude` reply with `is_error`), never from answer text on stdout. Besides the usual wording (rate limit, quota, usage limit, too many requests), a numeric `429` and `resource_exhausted` or `RESOURCE_EXHAUSTED` count as rate limits.
 
@@ -130,20 +177,20 @@ Clients ask for a tier instead of a bridge model:
 
 | Alias | Tried in order |
 | --- | --- |
-| `high` | `gemini-carbon`, `claude-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
-| `medium` | `gemini-neon`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
-| `low` | `gemini-hydrogen`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
-Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 600 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (9 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all five even if each target takes two attempts before it is evicted. The backend timeout is 150 seconds per attempt, above the bridge's 120 second `BRIDGE_TIMEOUT_MS`, and the request timeout is 600 seconds across all retries. The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
+Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 600 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (11 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all six even if each target takes two attempts before it is evicted. The backend timeout is 150 seconds per attempt, above the bridge's 120 second `BRIDGE_TIMEOUT_MS`, and the request timeout is 600 seconds across all retries. The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
 
-`grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases.
+`grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases. `claude-primary-*` and `claude-secondary-*` send `claude-opus` or `claude-sonnet` to the bridge's `/claude/primary/v1` and `/claude/secondary/v1` profile paths; the older `claude-opus`, `claude-sonnet` and `claude-fable` entries (path `/claude/v1`, the first profile) are still defined but no tier uses them.
 
 The OpenRouter models read `OPENROUTER_API_KEY` from the environment of the agentgateway process. The bridge needs no key. Rate limits are not set in this file.
 
 `../agentgateway/agentgateway.no-openrouter.yaml` is the same configuration without the OpenRouter models and failover targets: the tiers end `codex-astra`, `grok-web-expert`, and `grok` routes to `grok-web-expert` only. It is generated by `node ../agentgateway/scripts/generate-no-openrouter.mjs` (`--check` reports whether it is up to date) and is used when no OpenRouter key is configured.
 
-Both files set `config.modelCatalog` to `../agentgateway/costs-local-zero.json` (by absolute path), an overlay on the built-in cost catalog that gives the nine bridge models, under provider `custom`, input and output rates of 0.
+Both files set `config.modelCatalog` to `../agentgateway/costs-local-zero.json` (by absolute path), an overlay on the built-in cost catalog that gives the bridge models (including the four Claude profile models), under provider `custom`, input and output rates of 0.
 
 ```sh
 ~/.agentgateway/bin/agentgateway -f ../agentgateway/agentgateway.yaml
@@ -172,4 +219,4 @@ To stop one, use `launchctl bootout gui/$(id -u)/<label>`.
 npm test           # node --test
 ```
 
-The tests use `node:test` and `node:assert`. They never call the real CLIs: the `*_BIN` variables point at `fixtures/fake-cli.js` (`GROK_WEB_BIN` at `fixtures/fake-grok-web.js`, the same stand-in in its `grok-web` role), which reports how it was invoked and can simulate failures, and a few tests inject a fake runner through `createApp({ run })`. `test/run-agentgateway.test.js` runs the agentgateway run script and the `gemini-web` and `grok-web` launchers against stand-in binaries with a scratch `HOME`, and checks that the two gateway configs and the cost overlay stay consistent. Servers started by the tests use ephemeral ports (`BRIDGE_PORT=0`), so the suite passes while the real bridge is listening on 18780.
+The tests use `node:test` and `node:assert`. They never call the real CLIs: the `*_BIN` variables point at `fixtures/fake-cli.js` (`GROK_WEB_BIN` at `fixtures/fake-grok-web.js`, the same stand-in in its `grok-web` role), which reports how it was invoked and can simulate failures, and a few tests inject a fake runner through `createApp({ run })`. `test/run-agentgateway.test.js` runs the agentgateway run script and the `gemini-web` and `grok-web` launchers against stand-in binaries with a scratch `HOME`, and checks that the two gateway configs and the cost overlay stay consistent. `test/profiles.test.js` covers Claude profiles and the usage gate: the fake `claude` also speaks the `get_usage` control protocol and the stream-json output, steered by JSON files in each test profile's config directory. Servers started by the tests use ephemeral ports (`BRIDGE_PORT=0`), so the suite passes while the real bridge is listening on 18780.

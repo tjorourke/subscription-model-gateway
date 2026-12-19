@@ -5,7 +5,8 @@
 // [[fake:<scenario>]] directive to select a failure mode.
 
 import { spawn } from 'node:child_process';
-import { readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 const args = process.argv.slice(2);
 const provider = args[0] === 'exec' ? 'codex' : args.includes('-p') ? 'claude' : process.env.FAKE_CLI_PROVIDER === 'grok' ? 'grok' : 'gemini';
@@ -14,6 +15,70 @@ const start = Date.now();
 let prompt = '';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) prompt += chunk;
+
+// claude with CLAUDE_CONFIG_DIR: optional JSON settings in that directory steer the fake.
+const configDir = process.env.CLAUDE_CONFIG_DIR ?? null;
+const readConfig = (file) => {
+  if (!configDir) return null;
+  try {
+    return JSON.parse(readFileSync(path.join(configDir, file), 'utf8'));
+  } catch {
+    return null;
+  }
+};
+
+// The stream-json control protocol (usage poll): initialize, then get_usage.
+// <configDir>/fake-usage.json: {"mode":"ok"|"hang"|"badjson"|"error"|"exit",
+// "five":N,"seven":N,"available":bool,"omitSeven":bool,"extra":bool}.
+// Each run appends a line to <configDir>/fake-polls.log.
+if (provider === 'claude' && args.includes('--input-format')) {
+  const usage = readConfig('fake-usage.json') ?? {};
+  if (configDir) appendFileSync(path.join(configDir, 'fake-polls.log'), `${JSON.stringify({ args, start })}\n`);
+  const requests = prompt.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const send = (value) => new Promise((resolve) => process.stdout.write(`${JSON.stringify(value)}\n`, resolve));
+  await send({ type: 'system', subtype: 'init', session_id: 'fake' });
+  const mode = usage.mode ?? 'ok';
+  if (usage.delayMs) await new Promise((resolve) => setTimeout(resolve, usage.delayMs));
+  for (const request of requests) {
+    if (request.type !== 'control_request') continue;
+    if (request.request.subtype === 'initialize') {
+      await send({ type: 'control_response', response: { subtype: 'success', request_id: request.request_id, response: { commands: [] } } });
+      continue;
+    }
+    if (request.request.subtype !== 'get_usage') continue;
+    if (mode === 'hang') await new Promise((resolve) => setTimeout(resolve, 60_000));
+    if (mode === 'exit') process.exit(1);
+    if (mode === 'badjson') {
+      process.stdout.write('{"type":"control_response","response":{"subtype":"succ\n');
+      process.exit(0);
+    }
+    if (mode === 'error') {
+      await send({ type: 'control_response', response: { subtype: 'error', request_id: request.request_id, error: 'unknown subtype' } });
+      continue;
+    }
+    const limits = {
+      five_hour: { utilization: usage.five ?? 10, resets_at: '2026-01-01T00:00:00Z' },
+      ...(usage.omitSeven ? {} : { seven_day: { utilization: usage.seven ?? 5, resets_at: '2026-01-01T00:00:00Z' } }),
+      extra_usage: { is_enabled: usage.extra ?? false },
+    };
+    await send({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: request.request_id,
+        response: {
+          session: { total_cost_usd: 0 },
+          subscription_type: 'max',
+          rate_limits_available: usage.available ?? true,
+          rate_limits: limits,
+        },
+      },
+    });
+  }
+  // A real CLI may linger; the bridge has to stop it once it has its answer.
+  await new Promise((resolve) => setTimeout(resolve, 60_000));
+  process.exit(0);
+}
 
 const scenario = /\[\[fake:([\w-]+)\]\]/.exec(prompt)?.[1] ?? 'ok';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -168,6 +233,7 @@ const info = JSON.stringify({
   cwd: process.cwd(),
   cwdEntries: readdirSync(process.cwd()),
   outFile: outIndex >= 0 ? args[outIndex + 1] : null,
+  configDir,
   prompt,
   start,
   end: Date.now(),
@@ -189,6 +255,21 @@ if (provider === 'gemini') {
   process.stdout.write(
     `${JSON.stringify({ ok: true, response: info, model: reportedModel ?? args[args.indexOf('--model') + 1], durationMs: Date.now() - start })}\n`,
   );
+} else if (provider === 'claude' && args.includes('stream-json')) {
+  // --output-format stream-json --verbose: NDJSON, with the rate limit event from
+  // <configDir>/fake-live.json when present (and [[fake:claude-overage]] in the prompt).
+  const live = readConfig('fake-live.json');
+  const info2 = live ?? (scenario === 'claude-overage'
+    ? { status: 'allowed', rateLimitType: 'five_hour', overageStatus: 'allowed', isUsingOverage: true }
+    : { status: 'allowed', rateLimitType: 'five_hour', overageStatus: 'rejected', isUsingOverage: false,
+      unifiedWindows: { five_hour: { utilization: 0.4 }, seven_day: { utilization: 0.05 } } });
+  const lines = [
+    { type: 'system', subtype: 'init', session_id: 'fake' },
+    { type: 'rate_limit_event', rate_limit_info: info2 },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'partial' }] } },
+    { type: 'result', subtype: 'success', is_error: false, result: info, usage: { input_tokens: 11, cache_read_input_tokens: 2, output_tokens: 7 } },
+  ];
+  process.stdout.write(lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
 } else if (provider === 'claude') {
   process.stdout.write(
     JSON.stringify({

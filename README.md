@@ -43,19 +43,19 @@ Clients request an alias, not a concrete model:
 
 | Alias | Tried in order |
 | --- | --- |
-| `high` | `gemini-carbon`, `claude-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
-| `medium` | `gemini-neon`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
-| `low` | `gemini-hydrogen`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
-`high`, `medium`, `low` and `grok` are virtual models with failover. The order in every tier is Gemini, Claude, Codex, OpenRouter, then grok.com through `grok-web` as the last resort. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (9 retries after the first attempt) moves the request to the next target, so a single request can cascade through all five, even if each takes two attempts before it is evicted. In the slowest case, where four targets each run into the 120 second bridge timeout, the last one only gets what is left of the 600 second request timeout.
+`high`, `medium`, `low` and `grok` are virtual models with failover. The order in every tier is Gemini, the primary Claude account, the secondary Claude account, Codex, OpenRouter, then grok.com through `grok-web` as the last resort. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (11 retries after the first attempt) moves the request to the next target, so a single request can cascade through all six, even if each takes two attempts before it is evicted. In the slowest case, where five targets each run into the 120 second bridge timeout, nothing is left of the 600 second request timeout for the last; a Claude profile that is not configured or closed by its usage gate answers 503 at once and costs no time.
 
 The explicit `grok` alias asks for Grok itself: it goes to grok.com through `grok-web` (model `grok-web-expert`, the Expert mode of the model picker) and falls back to OpenRouter `x-ai/grok-4.7`, which is the internal model `or-grok` (a model and a virtual model cannot share a name). `grok-web-fast` (Fast mode) exists as an internal model and on the bridge, but no alias uses it.
 
 Without an `OPENROUTER_API_KEY` the gateway runs `agentgateway/agentgateway.no-openrouter.yaml`, which is generated from `agentgateway.yaml` without the OpenRouter models and targets: the tiers then end `codex-astra`, `grok-web-expert`, `grok` routes to `grok-web-expert` only, `image` does not exist, and nothing is ever sent to OpenRouter. After editing `agentgateway.yaml`, regenerate it with `node agentgateway/scripts/generate-no-openrouter.mjs` (a test fails when the two are out of sync).
 
-Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the nine CLI-backed models (provider `custom`) to 0, because they run on subscriptions. OpenRouter models keep their built-in prices.
+Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the CLI-backed models (provider `custom`, including the four Claude profile models) to 0, because they run on subscriptions. OpenRouter models keep their built-in prices.
 
 Timeouts form a hierarchy, so that a hung CLI fails over instead of using up the whole request:
 
@@ -65,6 +65,17 @@ Timeouts form a hierarchy, so that a hung CLI fails over instead of using up the
 | `BRIDGE_TIMEOUT_MS` (bridge) | 120 seconds | one request in the bridge, including time spent in its queue, after which the bridge stops the CLI and answers 503 |
 | `llm.policies.timeout.backendRequestTimeout` | 150 seconds | one attempt against one target |
 | `llm.policies.timeout.requestTimeout` | 600 seconds | the whole request, across all retries |
+
+## Claude accounts (profiles)
+
+The bridge can run Claude under more than one account. Each account is a profile with its own Claude config directory, listed in `~/.config/agentgateway/claude-profiles.json` (or `CLAUDE_PROFILES_FILE`); `claude-profiles.example.json` is a starting point, and `claude-profiles.json` is git-ignored:
+
+```sh
+cp claude-profiles.example.json ~/.config/agentgateway/claude-profiles.json
+CLAUDE_CONFIG_DIR=~/.claude-secondary claude    # sign in to the second account once
+```
+
+The gateway tiers try `/claude/primary` and then `/claude/secondary`. Without a profiles file there is a single profile, `primary`, using the normal `~/.claude` login exactly as before, and `/claude/secondary` answers 503 `claude_profile_not_configured`, so the tiers skip it. A profile with `maxUsagePct` has a usage gate: the bridge reads the account's five-hour and seven-day utilization through the CLI's `get_usage` control request, which makes no model call, and closes the profile (503) once either reaches the cap, when a live request reports overage use (`blockOverage`), or whenever no fresh, valid reading is available. It fails closed: an unreadable reading or an invalid profiles file closes the route, so traffic fails over instead of running up the account. `GET http://127.0.0.1:18780/claude/profiles/status` shows each profile's state. See `cli-openai-bridge/README.md` for the file format and the exact rules.
 
 ## grok-web
 
@@ -170,4 +181,4 @@ No test suite calls the real CLIs or a real browser session, and none needs port
 
 ## Smoke test
 
-`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`, `grok-web-expert`, `grok-web-fast`), the tiers `high`, `medium` and `low` and the `grok` alias through the gateway (for `grok` it reports which backend model answered), streaming on `low`, the UI and the model list. It uses the Tailscale URLs on ports 8448 and 8449 and falls back to `127.0.0.1:18790` and `127.0.0.1:18791` when they cannot be reached. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.
+`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`, `grok-web-expert`, `grok-web-fast`), `claude-opus` and `claude-sonnet` on the `primary` and `secondary` Claude profiles (a profile that is not configured or is closed by its usage gate is reported as `SKIP`), the profile status endpoint, the tiers `high`, `medium` and `low` and the `grok` alias through the gateway (for `grok` it reports which backend model answered), streaming on `low`, the UI and the model list. It uses the Tailscale URLs on ports 8448 and 8449 and falls back to `127.0.0.1:18790` and `127.0.0.1:18791` when they cannot be reached. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.

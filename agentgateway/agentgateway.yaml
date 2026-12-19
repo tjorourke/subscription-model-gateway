@@ -27,7 +27,14 @@
 #     response (429 or 5xx) evicts the target for health.eviction.duration, and
 #     llm.policies.retry lets the same request be re-selected onto the next
 #     priority, so one request can cascade
-#     gemini -> claude -> codex -> openrouter -> grok-web.
+#     gemini -> claude-primary -> claude-secondary -> codex -> openrouter -> grok-web.
+#   - claude-primary-* and claude-secondary-* are the same Claude models on two Claude
+#     accounts, served by the bridge's /claude/primary and /claude/secondary profile
+#     paths (claude-profiles.json, see the README). The bridge answers 503 when a
+#     profile is not configured or its usage gate is closed, so the target is evicted
+#     and the request moves on. The older claude-opus, claude-sonnet and claude-fable
+#     entries (bridge path /claude/v1, the first profile) stay defined for direct use
+#     but are not in any tier.
 #   - grok-web (grok.com through a browser profile, behind the bridge's /grok path) is
 #     the last resort of every tier, after OpenRouter. The public "grok" alias is a
 #     virtual model too: grok-web-expert first, then OpenRouter x-ai/grok-4.7 (the
@@ -38,12 +45,13 @@
 #     failed stays evicted for the rest of the request, however long the later
 #     attempts take (a bridge timeout alone takes about 120s), so retries never go
 #     back to a target that has already failed this request.
-#   - retry.attempts is 9, meaning 9 retries after the first attempt (10 attempts),
-#     so a single cold request can reach all 5 failover priorities even if every
-#     endpoint takes 2 attempts before it is evicted (5 x 2 = 10). It was 7 when
-#     there were 4 priorities. Time is the other bound: four targets that each run
-#     into the bridge's 120s timeout use 480s of the 600s requestTimeout, so in
-#     that slowest case the last priority gets what is left, not a full attempt.
+#   - retry.attempts is 11, meaning 11 retries after the first attempt (12 attempts),
+#     so a single cold request can reach all 6 failover priorities even if every
+#     endpoint takes 2 attempts before it is evicted (6 x 2 = 12). It was 9 for 5
+#     priorities. Time is the other bound: five targets that each run into the
+#     bridge's 120s timeout would use the whole 600s requestTimeout, so in that
+#     slowest case the last priorities get nothing. A closed Claude profile answers
+#     503 at once and costs no time.
 #   - config.modelCatalog adds costs-local-zero.json as an overlay on the built-in
 #     cost catalog (it has no "metadata", so it does not replace it). It sets the
 #     input and output rates of the local subscription models (provider "custom")
@@ -86,7 +94,7 @@ llm:
 
   policies:
     retry:
-      attempts: 9
+      attempts: 11
       codes: [429, 500, 502, 503, 504]
     # Timeout hierarchy: the bridge stops a CLI after 120s (BRIDGE_TIMEOUT_MS) and
     # answers 503, each backend attempt may take 150s, and the whole request,
@@ -182,6 +190,68 @@ llm:
       params:
         model: claude-fable
         baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
+    - name: claude-primary-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-primary-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
+    - name: claude-secondary-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-secondary-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -302,14 +372,16 @@ llm:
           targets:
             - model: gemini-carbon
               priority: 0
-            - model: claude-opus
+            - model: claude-primary-opus
               priority: 1
-            - model: codex-astra
+            - model: claude-secondary-opus
               priority: 2
-            - model: or-high
+            - model: codex-astra
               priority: 3
-            - model: grok-web-expert
+            - model: or-high
               priority: 4
+            - model: grok-web-expert
+              priority: 5
 
     - name: medium
       routing:
@@ -317,14 +389,16 @@ llm:
           targets:
             - model: gemini-neon
               priority: 0
-            - model: claude-sonnet
+            - model: claude-primary-sonnet
               priority: 1
-            - model: codex-astra
+            - model: claude-secondary-sonnet
               priority: 2
-            - model: or-medium
+            - model: codex-astra
               priority: 3
-            - model: grok-web-expert
+            - model: or-medium
               priority: 4
+            - model: grok-web-expert
+              priority: 5
 
     - name: low
       routing:
@@ -332,14 +406,16 @@ llm:
           targets:
             - model: gemini-hydrogen
               priority: 0
-            - model: claude-sonnet
+            - model: claude-primary-sonnet
               priority: 1
-            - model: codex-astra
+            - model: claude-secondary-sonnet
               priority: 2
-            - model: or-low
+            - model: codex-astra
               priority: 3
-            - model: grok-web-expert
+            - model: or-low
               priority: 4
+            - model: grok-web-expert
+              priority: 5
 
     # Explicit Grok: grok.com through grok-web first, OpenRouter as the fallback.
     - name: grok

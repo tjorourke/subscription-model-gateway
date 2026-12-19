@@ -138,7 +138,11 @@ describe('run-agentgateway.sh', () => {
 
 describe('agentgateway configs', () => {
   const code = (file) => readFileSync(file, 'utf8').split('\n').map((line) => line.replace(/#.*$/, '')).join('\n');
-  const LOCAL_MODELS = ['gemini-carbon', 'gemini-neon', 'gemini-hydrogen', 'claude-opus', 'claude-sonnet', 'claude-fable', 'codex-astra', 'grok-web-expert', 'grok-web-fast'];
+  const CLAUDE_PROFILE_MODELS = ['claude-primary-opus', 'claude-primary-sonnet', 'claude-secondary-opus', 'claude-secondary-sonnet'];
+  const LOCAL_MODELS = [
+    'gemini-carbon', 'gemini-neon', 'gemini-hydrogen', 'claude-opus', 'claude-sonnet', 'claude-fable', ...CLAUDE_PROFILE_MODELS,
+    'codex-astra', 'grok-web-expert', 'grok-web-fast',
+  ];
   const CATALOG = path.join(REPO, 'agentgateway/costs-local-zero.json');
   /** The failover targets (or their priorities) of a virtual model, in file order. */
   const block = (file, name) => {
@@ -162,25 +166,30 @@ describe('agentgateway configs', () => {
     }
     for (const name of LOCAL_MODELS) assert.match(text, new RegExp(`- name: ${name}$`, 'm'), name);
     for (const tier of ['high', 'medium', 'low', 'grok']) assert.match(text, new RegExp(`- name: ${tier}$`, 'm'), tier);
-    assert.equal(text.match(/- model: /g).length, 13, 'four local targets per tier, one for grok');
+    assert.equal(text.match(/- model: /g).length, 16, 'five local targets per tier, one for grok');
     // grok-web stays: last in every tier, and the only target of the grok alias.
-    assert.deepEqual(targets(NO_OPENROUTER, 'high'), ['gemini-carbon', 'claude-opus', 'codex-astra', 'grok-web-expert']);
-    assert.deepEqual(targets(NO_OPENROUTER, 'medium'), ['gemini-neon', 'claude-sonnet', 'codex-astra', 'grok-web-expert']);
-    assert.deepEqual(targets(NO_OPENROUTER, 'low'), ['gemini-hydrogen', 'claude-sonnet', 'codex-astra', 'grok-web-expert']);
+    assert.deepEqual(targets(NO_OPENROUTER, 'high'), ['gemini-carbon', 'claude-primary-opus', 'claude-secondary-opus', 'codex-astra', 'grok-web-expert']);
+    assert.deepEqual(targets(NO_OPENROUTER, 'medium'), ['gemini-neon', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'grok-web-expert']);
+    assert.deepEqual(targets(NO_OPENROUTER, 'low'), ['gemini-hydrogen', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'grok-web-expert']);
     assert.deepEqual(targets(NO_OPENROUTER, 'grok'), ['grok-web-expert']);
+    for (const tier of ['high', 'medium', 'low']) assert.deepEqual(priorities(NO_OPENROUTER, tier), [0, 1, 2, 3, 5], tier);
     // The full config still has them.
     assert.match(code(FULL), /provider: openrouter/);
-    assert.equal(code(FULL).match(/- model: /g).length, 17);
+    assert.equal(code(FULL).match(/- model: /g).length, 20);
   });
 
   test('full config: grok-web is the last target of every tier, and grok is a virtual model', () => {
-    assert.deepEqual(targets(FULL, 'high'), ['gemini-carbon', 'claude-opus', 'codex-astra', 'or-high', 'grok-web-expert']);
-    assert.deepEqual(targets(FULL, 'medium'), ['gemini-neon', 'claude-sonnet', 'codex-astra', 'or-medium', 'grok-web-expert']);
-    assert.deepEqual(targets(FULL, 'low'), ['gemini-hydrogen', 'claude-sonnet', 'codex-astra', 'or-low', 'grok-web-expert']);
+    assert.deepEqual(targets(FULL, 'high'), ['gemini-carbon', 'claude-primary-opus', 'claude-secondary-opus', 'codex-astra', 'or-high', 'grok-web-expert']);
+    assert.deepEqual(targets(FULL, 'medium'), ['gemini-neon', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'or-medium', 'grok-web-expert']);
+    assert.deepEqual(targets(FULL, 'low'), ['gemini-hydrogen', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'or-low', 'grok-web-expert']);
+    // The unprofiled claude-* models are not in any tier.
+    for (const tier of ['high', 'medium', 'low', 'grok']) {
+      for (const name of ['claude-opus', 'claude-sonnet', 'claude-fable']) assert.ok(!targets(FULL, tier).includes(name), `${tier} ${name}`);
+    }
     assert.deepEqual(targets(FULL, 'grok'), ['grok-web-expert', 'or-grok']);
     const text = code(FULL);
     for (const tier of ['high', 'medium', 'low']) {
-      assert.deepEqual(priorities(FULL, tier), [0, 1, 2, 3, 4], tier);
+      assert.deepEqual(priorities(FULL, tier), [0, 1, 2, 3, 4, 5], tier);
     }
     assert.deepEqual(priorities(FULL, 'grok'), [0, 1]);
     // No name is used twice across models and virtual models.
@@ -190,9 +199,16 @@ describe('agentgateway configs', () => {
     for (const name of ['grok-web-expert', 'grok-web-fast']) {
       assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${name}\\n\\s+baseUrl: http://127\\.0\\.0\\.1:18780/grok/v1\\n`));
     }
-    // Two attempts per priority for a cold cascade through all five.
+    // Each Claude profile model points at its bridge profile path, with the tier's Claude model.
+    for (const [name, model, profile] of [
+      ['claude-primary-opus', 'claude-opus', 'primary'], ['claude-primary-sonnet', 'claude-sonnet', 'primary'],
+      ['claude-secondary-opus', 'claude-opus', 'secondary'], ['claude-secondary-sonnet', 'claude-sonnet', 'secondary'],
+    ]) {
+      assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${model}\\n\\s+baseUrl: http://127\\.0\\.0\\.1:18780/claude/${profile}/v1\\n`), name);
+    }
+    // Two attempts per priority for a cold cascade through all six.
     const attempts = Number(/retry:\n\s+attempts: (\d+)/.exec(text)[1]);
-    assert.ok(attempts + 1 >= 5 * 2, `retry.attempts is ${attempts}`);
+    assert.ok(attempts + 1 >= 6 * 2, `retry.attempts is ${attempts}`);
   });
 
   test('every eviction lasts as long as requestTimeout (600s)', () => {

@@ -64,16 +64,19 @@ export async function terminateActive(graceMs = KILL_GRACE_MS) {
 /**
  * Run a binary without a shell, writing `input` to stdin. The child leads its own
  * process group, so a timeout, an abort or an output overflow stops its descendants too.
+ * `env` replaces the inherited environment when given. `onStdout` sees each stdout chunk
+ * as it arrives (the usage poller uses it to stop the CLI as soon as it has its answer).
  * Resolves (never rejects) with
  * { code, signal, stdout, stderr, timedOut, aborted, overflow, spawnError }, even
  * when a descendant keeps the output pipes open after the CLI has exited.
  */
-export function runCli({ bin, args, input, cwd, timeoutMs, signal, maxOutputBytes = MAX_OUTPUT_BYTES }) {
+export function runCli({ bin, args, input, cwd, env, timeoutMs, signal, onStdout, maxOutputBytes = MAX_OUTPUT_BYTES }) {
   return new Promise((resolve) => {
     const base = { code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false, overflow: false };
     let child;
     try {
-      child = spawn(bin, args, { cwd, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      // Without `env` the child inherits process.env, as it always has.
+      child = spawn(bin, args, { cwd, env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
       resolve({ ...base, spawnError: error });
       return;
@@ -154,6 +157,7 @@ export function runCli({ bin, args, input, cwd, timeoutMs, signal, maxOutputByte
     };
     child.stdout.on('data', (chunk) => {
       outBytes = collect(out, chunk, outBytes);
+      onStdout?.(chunk);
     });
     child.stderr.on('data', (chunk) => {
       errBytes = collect(err, chunk, errBytes);
@@ -193,6 +197,17 @@ function parseJson(text) {
   } catch {
     return undefined;
   }
+}
+
+/** The JSON objects of an NDJSON text; lines that are not JSON objects are skipped. */
+export function parseNdjson(text) {
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    const value = parseJson(line);
+    if (value && typeof value === 'object' && !Array.isArray(value)) out.push(value);
+  }
+  return out;
 }
 
 function num(value) {
@@ -338,12 +353,28 @@ const PROVIDERS = {
     // --tools "", --no-session-persistence and --strict-mcp-config are all confirmed in
     // `claude --help`. --strict-mcp-config without --mcp-config means that no MCP server
     // from the user's or a project's settings is loaded.
-    args: (cliModel) => [
-      '-p', '--model', cliModel, '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
+    // With `stream` (profiles with a usage gate) the output is NDJSON (stream-json needs
+    // --verbose with -p), which also carries the rate_limit_event lines.
+    args: (cliModel, _outFile, { stream = false } = {}) => [
+      '-p', '--model', cliModel,
+      ...(stream ? ['--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
+      '--tools', '', '--no-session-persistence', '--strict-mcp-config',
     ],
-    async parse(result) {
-      let json = parseJson(result.stdout);
-      if (Array.isArray(json)) json = json.findLast((item) => item && item.type === 'result');
+    async parse(result, _outFile, _cliModel, { stream = false, onRateLimit } = {}) {
+      let json;
+      if (stream) {
+        const events = parseNdjson(result.stdout);
+        // Rate limit events count even when the run failed.
+        for (const event of events) {
+          if (event.type === 'rate_limit_event' && event.rate_limit_info && typeof event.rate_limit_info === 'object') {
+            onRateLimit?.(event.rate_limit_info);
+          }
+        }
+        json = events.findLast((event) => event.type === 'result');
+      } else {
+        json = parseJson(result.stdout);
+        if (Array.isArray(json)) json = json.findLast((item) => item && item.type === 'result');
+      }
       const resultText = json && typeof json.result === 'string' ? json.result : '';
       if (result.code !== 0 || !json || json.is_error === true) throw failure('claude', result, resultText);
       if (typeof json.result !== 'string') throw failure('claude', result);
@@ -376,11 +407,14 @@ const PROVIDERS = {
 /**
  * Run `prompt` through the CLI for `model`. Returns { text, usage } or throws HttpError.
  * `run` is the injectable low-level runner (defaults to a real spawn).
+ * `childEnv` replaces the inherited environment of the CLI (claude profiles);
+ * `claude` holds per-run claude options: { stream, onRateLimit }.
  */
-export async function complete({ model, prompt, env, timeoutMs, signal, run = runCli }) {
+export async function complete({ model, prompt, env, timeoutMs, signal, run = runCli, childEnv, claude }) {
   const { provider, cliModel } = MODELS[model];
   const spec = PROVIDERS[provider];
   const bin = env[spec.binEnv] || spec.defaultBin;
+  const options = provider === 'claude' ? (claude ?? {}) : {};
 
   // scratch/cwd is the empty working directory; the codex output file lives beside it.
   const scratch = await mkdtemp(path.join(tmpdir(), 'cli-openai-bridge-'));
@@ -388,9 +422,12 @@ export async function complete({ model, prompt, env, timeoutMs, signal, run = ru
     const cwd = path.join(scratch, 'cwd');
     await mkdir(cwd);
     const outFile = path.join(scratch, 'last-message.txt');
-    const result = await run({ bin, args: spec.args(cliModel, outFile), input: prompt, cwd, timeoutMs, signal, provider });
+    const result = await run({
+      bin, args: spec.args(cliModel, outFile, options), input: prompt, cwd, timeoutMs, signal, provider,
+      ...(childEnv ? { env: childEnv } : {}),
+    });
     if (result.spawnError || result.timedOut || result.aborted || result.overflow) throw failure(provider, result);
-    return await spec.parse(result, outFile, cliModel);
+    return await spec.parse(result, outFile, cliModel, options);
   } finally {
     await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }
