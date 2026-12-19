@@ -3,6 +3,7 @@
 // standing in for from its arguments, and the prompt on stdin may contain a
 // [[fake:<scenario>]] directive to select a failure mode.
 
+import { spawn } from 'node:child_process';
 import { readdirSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -20,7 +21,49 @@ const fail = (code, message) => {
   process.exit(code);
 };
 
+// Start a descendant that shares our stdio and ignores SIGTERM, and record both
+// PIDs in the file named by a [[pidfile:<path>]] directive.
+const spawnTree = () => {
+  const grandchild = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+    stdio: 'inherit',
+  });
+  grandchild.unref();
+  const pidFile = /\[\[pidfile:([^\]]+)\]\]/.exec(prompt)?.[1];
+  if (pidFile) writeFileSync(pidFile, JSON.stringify({ pid: process.pid, grandchild: grandchild.pid }));
+};
+
+let reportedModel = null;
+
 switch (scenario) {
+  case 'stderr-429':
+    fail(1, 'Error: request failed with status 429');
+    break;
+  case 'stdout-ratelimit-crash':
+    process.stdout.write('The answer discussed rate limit and quota handling.\n');
+    fail(1, 'Error: failed to launch browser');
+    break;
+  case 'wrong-model':
+    reportedModel = args.includes('carbon') ? 'Gemini 4 Hydrogen' : 'Gemini 4 Carbon';
+    break;
+  case 'label-enterprise':
+    reportedModel = { carbon: 'Gemini 4 Carbon', neon: 'Gemini 4 Neon', hydrogen: 'Gemini 4 Hydrogen' }[args[1]];
+    break;
+  case 'label-consumer':
+    reportedModel = { carbon: 'Pro', neon: 'Thinking', hydrogen: 'Fast' }[args[1]];
+    break;
+  case 'flood': {
+    const block = Buffer.alloc(1024 * 1024, 'x');
+    for (let i = 0; i < 9; i += 1) await new Promise((resolve) => process.stdout.write(block, resolve));
+    await sleep(60_000);
+    break;
+  }
+  case 'tree-hang':
+    spawnTree();
+    await sleep(60_000);
+    break;
+  case 'tree-exit':
+    spawnTree();
+    break;
   case 'ratelimit':
     fail(1, 'Error: You have hit your usage limit. Try again later.');
     break;
@@ -75,7 +118,7 @@ const info = JSON.stringify({
 });
 
 if (provider === 'gemini') {
-  const model = args[args.indexOf('--model') + 1];
+  const model = reportedModel ?? args[args.indexOf('--model') + 1];
   process.stdout.write(
     JSON.stringify({ prompt, model, response: info, durationMs: Date.now() - start, timestamp: new Date().toISOString() }),
   );

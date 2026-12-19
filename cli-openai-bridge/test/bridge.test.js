@@ -1,15 +1,60 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Caps, parseCaps } from '../src/caps.js';
+import { geminiModeMatches, runCli } from '../src/cli.js';
+import { Limiter, QueueFullError } from '../src/limiter.js';
 import { resolveModel } from '../src/models.js';
 import { buildPrompt } from '../src/prompt.js';
 import { createApp, isLoopback, start } from '../src/server.js';
 
 // Every CLI binary points at the fake, so no real CLI is ever called.
 const FAKE = fileURLToPath(new URL('../fixtures/fake-cli.js', import.meta.url));
-const FAKE_ENV = { GEMINI_WEB_BIN: FAKE, CLAUDE_BIN: FAKE, CODEX_BIN: FAKE };
+const SERVER = fileURLToPath(new URL('../src/server.js', import.meta.url));
+// Scratch directory for state files and PID files; nothing is written to the home directory.
+const TMP = mkdtempSync(path.join(tmpdir(), 'cli-openai-bridge-test-'));
+after(() => rmSync(TMP, { recursive: true, force: true }));
+const FAKE_ENV = {
+  GEMINI_WEB_BIN: FAKE, CLAUDE_BIN: FAKE, CODEX_BIN: FAKE,
+  BRIDGE_CAPS_STATE: path.join(TMP, 'default-caps.json'),
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+async function waitFor(check, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const value = check();
+    if (value) return value;
+    await sleep(25);
+  }
+  return check();
+}
+let pidFileCount = 0;
+const newPidFile = () => path.join(TMP, `pids-${(pidFileCount += 1)}.json`);
+const readPids = (file) => waitFor(() => {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+});
+/** A fake low-level runner that answers like gemini-web --json. */
+const okRun = (extra = {}) => async ({ args }) => ({
+  code: 0, signal: null, stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null,
+  stdout: JSON.stringify({ model: args[1], response: 'ok', ...extra }),
+});
 const ALL_MODELS = [
   'gemini-carbon', 'gemini-neon', 'gemini-hydrogen',
   'claude-opus', 'claude-sonnet', 'claude-fable',
@@ -280,6 +325,27 @@ describe('bridge', () => {
     assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-neon', '[[fake:resource-exhausted]]')), 429);
   });
 
+  test('numeric 429 on stderr -> 429 for each provider', async () => {
+    for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra']) {
+      assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:stderr-429]]')), 429, 'rate_limit_exceeded');
+    }
+  });
+
+  test('a successful answer mentioning rate limits stays 200', async () => {
+    const text = 'Explain the 429 rate limit, quota and RESOURCE_EXHAUSTED errors, and how to log in';
+    for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra']) {
+      const { status, info } = await chat(app, '/v1/chat/completions', chatBody(model, text));
+      assert.equal(status, 200, model);
+      assert.equal(info.prompt, `User: ${text}`);
+    }
+  });
+
+  test('rate-limit words on stdout do not turn another failure into 429', async () => {
+    for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra']) {
+      assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:stdout-ratelimit-crash]]')), 503, 'cli_error');
+    }
+  });
+
   test('claude is_error JSON: usage limit -> 429, not logged in -> 503', async () => {
     assertError(await chat(app, '/v1/chat/completions', chatBody('claude-opus', '[[fake:claude-limit]]')), 429, 'rate_limit_exceeded');
     assertError(await chat(app, '/v1/chat/completions', chatBody('claude-opus', '[[fake:claude-not-logged-in]]')), 503, 'cli_not_signed_in');
@@ -425,14 +491,14 @@ describe('failure modes needing their own server', () => {
   test('caps: 429 once the cap is exceeded, without calling the CLI, and the window slides', async () => {
     let clock = 1_000_000;
     let calls = 0;
-    const run = async () => {
+    const run = (options) => {
       calls += 1;
-      return {
-        code: 0, signal: null, stderr: '', timedOut: false, aborted: false, spawnError: null,
-        stdout: JSON.stringify({ response: 'ok' }),
-      };
+      return okRun()(options);
     };
-    const app = await launch({ BRIDGE_CAPS: 'gemini-carbon=2/5h, gemini-neon=1/10m' }, { run, now: () => clock });
+    const app = await launch(
+      { BRIDGE_CAPS: 'gemini-carbon=2/5h, gemini-neon=1/10m', BRIDGE_CAPS_STATE: path.join(TMP, 'slide-caps.json') },
+      { run, now: () => clock },
+    );
     try {
       const send = async (model) => (await app.post('/v1/chat/completions', chatBody(model))).status;
       assert.equal(await send('gemini-carbon'), 200);
@@ -456,11 +522,203 @@ describe('failure modes needing their own server', () => {
     }
   });
 
-  test('caps are off by default', async () => {
-    const run = async () => ({
-      code: 0, signal: null, stderr: '', timedOut: false, aborted: false, spawnError: null,
-      stdout: JSON.stringify({ response: 'ok', usage: { prompt_tokens: 3, completion_tokens: 4 } }),
+  test('caps: the slot is taken at dispatch, so a request dropped in the queue costs nothing', async () => {
+    let release;
+    let calls = 0;
+    const run = (options) => {
+      calls += 1;
+      return new Promise((resolve) => (release = () => resolve(okRun()(options))));
+    };
+    const stateFile = path.join(TMP, 'dispatch-caps.json');
+    const app = await launch({ BRIDGE_CAPS: 'gemini-carbon=2/5h', BRIDGE_CAPS_STATE: stateFile }, { run });
+    try {
+      const first = app.post('/v1/chat/completions', chatBody('gemini-carbon'));
+      await waitFor(() => calls === 1);
+      // Second request waits behind the first (gemini is serialised), then disconnects.
+      const abort = new AbortController();
+      const second = fetch(`${app.base}/v1/chat/completions`, {
+        method: 'POST', body: JSON.stringify(chatBody('gemini-carbon')), signal: abort.signal,
+      });
+      await sleep(100);
+      abort.abort();
+      await assert.rejects(second);
+      await waitFor(() => app.logs.some((line) => line.includes('status=503')));
+      release();
+      assert.equal((await first).status, 200);
+      assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).hits['gemini-carbon'].length, 1);
+      // One slot is still free: the dropped request did not use it.
+      const third = app.post('/v1/chat/completions', chatBody('gemini-carbon'));
+      await waitFor(() => calls === 2);
+      release();
+      assert.equal((await third).status, 200);
+      assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-carbon')), 429, 'local_cap_exceeded');
+      assert.equal(calls, 2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('caps survive a restart through BRIDGE_CAPS_STATE', async () => {
+    const env = { BRIDGE_CAPS: 'gemini-carbon=1/5h', BRIDGE_CAPS_STATE: path.join(TMP, 'restart-caps.json') };
+    let app = await launch(env, { run: okRun() });
+    assert.equal((await app.post('/v1/chat/completions', chatBody('gemini-carbon'))).status, 200);
+    await app.close();
+    app = await launch(env, { run: okRun() });
+    try {
+      assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-carbon')), 429, 'local_cap_exceeded');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('BRIDGE_MAX_QUEUE: 503 bridge_busy when the waiting queue is full', async () => {
+    const releases = [];
+    const run = (options) => new Promise((resolve) => releases.push(() => resolve(okRun()(options))));
+    const app = await launch({ BRIDGE_MAX_QUEUE: '1' }, { run });
+    try {
+      const running = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      await waitFor(() => releases.length === 1);
+      const queued = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      await sleep(100);
+      assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-neon')), 503, 'bridge_busy');
+      releases[0]();
+      assert.equal((await running).status, 200);
+      await waitFor(() => releases.length === 2);
+      releases[1]();
+      assert.equal((await queued).status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('timeout kills the whole process group, including a descendant that ignores SIGTERM', async () => {
+    const app = await launch({ BRIDGE_TIMEOUT_MS: '400' });
+    try {
+      const pidFile = newPidFile();
+      const started = Date.now();
+      const result = await chat(app, '/v1/chat/completions', chatBody('claude-sonnet', `[[fake:tree-hang]] [[pidfile:${pidFile}]]`));
+      assertError(result, 503, 'cli_timeout');
+      assert.ok(Date.now() - started < 5000);
+      const { pid, grandchild } = await readPids(pidFile);
+      assert.ok(await waitFor(() => !alive(pid) && !alive(grandchild)), 'CLI and descendant must be gone');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('client disconnect kills the whole process group', async () => {
+    const app = await launch();
+    try {
+      const pidFile = newPidFile();
+      const abort = new AbortController();
+      const pending = fetch(`${app.base}/v1/chat/completions`, {
+        method: 'POST',
+        body: JSON.stringify(chatBody('codex-astra', `[[fake:tree-hang]] [[pidfile:${pidFile}]]`)),
+        signal: abort.signal,
+      });
+      const { pid, grandchild } = await readPids(pidFile);
+      assert.ok(alive(pid) && alive(grandchild));
+      abort.abort();
+      await assert.rejects(pending);
+      assert.ok(await waitFor(() => !alive(pid) && !alive(grandchild)), 'CLI and descendant must be gone');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('a descendant holding the pipes open cannot block the reply', async () => {
+    const app = await launch();
+    try {
+      const pidFile = newPidFile();
+      const started = Date.now();
+      const { status, info } = await chat(app, '/v1/chat/completions', chatBody('gemini-neon', `[[fake:tree-exit]] [[pidfile:${pidFile}]]`));
+      assert.equal(status, 200);
+      assert.equal(info.provider, 'gemini');
+      assert.ok(Date.now() - started < 5000, 'runCli must resolve soon after the CLI exits');
+      const { grandchild } = await readPids(pidFile);
+      assert.ok(await waitFor(() => !alive(grandchild)), 'the leftover descendant is killed');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('SIGTERM shuts the server down and kills active CLIs', async () => {
+    const pidFile = newPidFile();
+    const server = spawn(process.execPath, [SERVER], {
+      env: { ...process.env, ...FAKE_ENV, BRIDGE_PORT: '0', BRIDGE_HOST: '127.0.0.1', BRIDGE_CAPS: '' },
+      stdio: ['ignore', 'pipe', 'inherit'],
     });
+    try {
+      let stdout = '';
+      server.stdout.on('data', (chunk) => (stdout += chunk));
+      const port = await waitFor(() => /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)?.[1]);
+      assert.ok(port, 'server should start');
+      const pending = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        body: JSON.stringify(chatBody('claude-sonnet', `[[fake:tree-hang]] [[pidfile:${pidFile}]]`)),
+      }).then((res) => res.status, () => 'closed');
+      const { pid, grandchild } = await readPids(pidFile);
+      assert.ok(alive(pid) && alive(grandchild));
+      const exited = new Promise((resolve) => server.on('exit', (code) => resolve(code)));
+      const started = Date.now();
+      server.kill('SIGTERM');
+      assert.equal(await exited, 0);
+      assert.ok(Date.now() - started < 6000, 'shutdown must be bounded');
+      assert.ok(await waitFor(() => !alive(pid) && !alive(grandchild)), 'CLI and descendant must be gone');
+      await pending;
+    } finally {
+      server.kill('SIGKILL');
+    }
+  });
+
+  test('CLI output over 8 MiB -> killed, 503 cli_output_too_large', async () => {
+    const app = await launch();
+    try {
+      const started = Date.now();
+      assertError(await chat(app, '/v1/chat/completions', chatBody('claude-sonnet', '[[fake:flood]]')), 503, 'cli_output_too_large');
+      assert.ok(Date.now() - started < 5000);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('runCli caps stderr as well and reports overflow', async () => {
+    const result = await runCli({
+      bin: process.execPath,
+      args: ['-e', "process.stderr.write('x'.repeat(5000)); setInterval(() => {}, 1000);"],
+      input: '', cwd: TMP, timeoutMs: 10_000, maxOutputBytes: 1000,
+    });
+    assert.equal(result.overflow, true);
+    assert.equal(result.timedOut, false);
+    assert.ok(result.stderr.length <= 1000);
+  });
+
+  test('gemini-web answering with another model -> 503 gemini_model_mismatch', async () => {
+    const app = await launch();
+    try {
+      for (const model of ['gemini-carbon', 'gemini-neon', 'gemini-hydrogen']) {
+        assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:wrong-model]]')), 503, 'gemini_model_mismatch');
+        for (const scenario of ['label-enterprise', 'label-consumer']) {
+          assert.equal((await chat(app, '/v1/chat/completions', chatBody(model, `[[fake:${scenario}]]`))).status, 200, `${model} ${scenario}`);
+        }
+      }
+      // Other providers have no such check.
+      assert.equal((await chat(app, '/v1/chat/completions', chatBody('claude-opus', '[[fake:wrong-model]]'))).status, 200);
+    } finally {
+      await app.close();
+    }
+    const noModel = await launch({}, {
+      run: async () => ({ code: 0, signal: null, stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null, stdout: JSON.stringify({ response: 'ok' }) }),
+    });
+    try {
+      assertError(await chat(noModel, '/v1/chat/completions', chatBody('gemini-neon')), 503, 'gemini_model_mismatch');
+    } finally {
+      await noModel.close();
+    }
+  });
+
+  test('caps are off by default', async () => {
+    const run = okRun({ usage: { prompt_tokens: 3, completion_tokens: 4 } });
     const app = await launch({}, { run });
     try {
       for (let i = 0; i < 5; i += 1) {
@@ -477,34 +735,132 @@ describe('failure modes needing their own server', () => {
   });
 });
 
+const readdirNames = (dir) => readdirSync(dir).sort();
+
 describe('units', () => {
   test('parseCaps', () => {
     assert.deepEqual([...parseCaps('')], []);
     assert.deepEqual([...parseCaps(undefined)], []);
     assert.deepEqual(
-      [...parseCaps('gemini-carbon=10/5h,Gemini-Neon=30/30m, x=1/1d,y=2/45s')],
+      [...parseCaps('gemini-carbon=10/5h,Gemini-Neon=30/30m, claude-opus=1/1d,codex-astra=2/45s')],
       [
         ['gemini-carbon', { limit: 10, windowMs: 18_000_000 }],
         ['gemini-neon', { limit: 30, windowMs: 1_800_000 }],
-        ['x', { limit: 1, windowMs: 86_400_000 }],
-        ['y', { limit: 2, windowMs: 45_000 }],
+        ['claude-opus', { limit: 1, windowMs: 86_400_000 }],
+        ['codex-astra', { limit: 2, windowMs: 45_000 }],
       ],
     );
     assert.throws(() => parseCaps('gemini-carbon=ten/5h'), /Invalid BRIDGE_CAPS/);
     assert.throws(() => parseCaps('gemini-carbon'), /Invalid BRIDGE_CAPS/);
   });
 
+  test('parseCaps rejects doubtful entries', () => {
+    assert.throws(() => parseCaps('gemini-carbn=10/5h'), /unknown model "gemini-carbn"/);
+    assert.throws(() => parseCaps('high=10/5h'), /unknown model/);
+    assert.throws(() => parseCaps('gemini-carbon=10/0s'), /window must be greater than zero/);
+    assert.throws(() => parseCaps('gemini-carbon=10/-5h'), /Invalid BRIDGE_CAPS/);
+    assert.throws(() => parseCaps('gemini-carbon=1/1h,Gemini-Carbon=2/1h'), /more than once/);
+    assert.throws(() => parseCaps('gemini-carbon=1.5/1h'), /Invalid BRIDGE_CAPS/);
+    assert.throws(() => parseCaps('gemini-carbon=1/1.5h'), /Invalid BRIDGE_CAPS/);
+    assert.throws(() => parseCaps('gemini-carbon=1e3/1h'), /Invalid BRIDGE_CAPS/);
+    assert.throws(() => parseCaps('gemini-carbon=99999999999999999999/1h'), /count is too large/);
+    assert.throws(() => parseCaps('gemini-carbon=1/99999999999999d'), /window is too large/);
+    assert.deepEqual([...parseCaps('gemini-carbon=0/1h')], [['gemini-carbon', { limit: 0, windowMs: 3_600_000 }]]);
+  });
+
+  test('an invalid BRIDGE_CAPS stops the server at startup with a clear message', async () => {
+    assert.throws(() => createApp({ env: { BRIDGE_CAPS: 'nope=1/1h' }, log: () => {} }), /Invalid BRIDGE_CAPS entry "nope=1\/1h"/);
+    const child = spawn(process.execPath, [SERVER], {
+      env: { ...process.env, BRIDGE_PORT: '0', BRIDGE_CAPS: 'gemini-carbon=5/0h', BRIDGE_CAPS_STATE: path.join(TMP, 'never.json') },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const [code] = await new Promise((resolve) => child.on('close', (...result) => resolve(result)));
+    assert.equal(code, 1);
+    assert.match(stderr, /Invalid BRIDGE_CAPS entry "gemini-carbon=5\/0h": the window must be greater than zero/);
+  });
+
+  test('Caps persistence: atomic private state file, reloaded without expired entries', () => {
+    const dir = path.join(TMP, 'state', 'nested');
+    const stateFile = path.join(dir, 'caps.json');
+    let clock = 1_000_000;
+    const now = () => clock;
+    const spec = 'gemini-carbon=2/1h,gemini-neon=1/1m';
+    const first = new Caps(spec, { now, stateFile });
+    assert.equal(first.tryAcquire('gemini-carbon'), true);
+    assert.equal(first.tryAcquire('gemini-neon'), true);
+    assert.equal(statSync(stateFile).mode & 0o777, 0o600);
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+    assert.deepEqual(readdirNames(dir), ['caps.json'], 'no temporary file is left behind');
+
+    clock += 61_000; // the neon entry has expired, the carbon entry has not
+    const second = new Caps(spec, { now, stateFile });
+    assert.equal(second.tryAcquire('gemini-neon'), true);
+    assert.equal(second.tryAcquire('gemini-carbon'), true);
+    assert.equal(second.tryAcquire('gemini-carbon'), false);
+    assert.equal(new Caps(spec, { now, stateFile }).available('gemini-carbon'), false);
+  });
+
+  test('Caps persistence tolerates a missing or corrupt state file', () => {
+    for (const [name, content] of [['missing.json', null], ['corrupt.json', '{"hits": {"gemini-carbon": [1,'], ['odd.json', '{"hits": {"gemini-carbon": "x", "gemini-neon": [null, "a", 1e99]}}'], ['array.json', '[]']]) {
+      const stateFile = path.join(TMP, name);
+      if (content !== null) writeFileSync(stateFile, content);
+      const caps = new Caps('gemini-carbon=1/1h,gemini-neon=1/1h', { now: () => 5_000_000, stateFile });
+      assert.equal(caps.tryAcquire('gemini-carbon'), true, name);
+      assert.equal(caps.tryAcquire('gemini-neon'), true, name);
+      assert.equal(caps.tryAcquire('gemini-carbon'), false, name);
+      assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).hits, { 'gemini-carbon': [5_000_000], 'gemini-neon': [5_000_000] });
+    }
+  });
+
+  test('Limiter: bounded queue, and aborted queued tasks are dropped at once', async () => {
+    const limiter = new Limiter(1, 2);
+    let release;
+    const running = limiter.run(() => new Promise((resolve) => (release = resolve)));
+    const abort = new AbortController();
+    let ranAborted = false;
+    const queuedAborted = limiter.run(() => (ranAborted = true), abort.signal);
+    const queued = limiter.run(() => 'second');
+    await assert.rejects(limiter.run(() => 'third'), QueueFullError);
+    abort.abort();
+    await assert.rejects(queuedAborted, /aborted/);
+    assert.equal(limiter.queue.length, 1, 'the aborted entry has left the queue');
+    const refill = limiter.run(() => 'refill'); // its place is free again
+    release('first');
+    assert.deepEqual(await Promise.all([running, queued, refill]), ['first', 'second', 'refill']);
+    assert.equal(ranAborted, false);
+  });
+
+  test('geminiModeMatches', () => {
+    for (const [tier, labels] of Object.entries({
+      carbon: ['carbon', 'Gemini 4 Carbon', 'Pro', 'pro'],
+      neon: ['neon', 'Gemini 4 Neon', 'Thinking'],
+      hydrogen: ['hydrogen', 'Gemini 4 Hydrogen', 'Fast'],
+    })) {
+      for (const label of labels) assert.equal(geminiModeMatches(tier, label), true, `${tier} ${label}`);
+    }
+    for (const [tier, label] of [['carbon', 'Gemini 4 Neon'], ['neon', 'Pro'], ['hydrogen', 'Auto'], ['carbon', 'default'], ['carbon', undefined], ['carbon', null], ['neon', 'profile']]) {
+      assert.equal(geminiModeMatches(tier, label), false, `${tier} ${label}`);
+    }
+  });
+
   test('Caps sliding window', () => {
     let clock = 0;
-    const caps = new Caps('m=2/1m', () => clock);
-    assert.equal(caps.tryAcquire('m'), true);
+    const m = 'gemini-neon';
+    const caps = new Caps(`${m}=2/1m`, { now: () => clock });
+    assert.equal(caps.tryAcquire(m), true);
     clock = 30_000;
-    assert.equal(caps.tryAcquire('m'), true);
-    assert.equal(caps.tryAcquire('m'), false);
-    clock = 60_001; // first hit has left the window, second has not
-    assert.equal(caps.tryAcquire('m'), true);
-    assert.equal(caps.tryAcquire('m'), false);
-    assert.equal(caps.tryAcquire('other'), true);
+    assert.equal(caps.available(m), true);
+    assert.equal(caps.tryAcquire(m), true);
+    assert.equal(caps.available(m), false);
+    assert.equal(caps.tryAcquire(m), false);
+    clock = 60_000; // exactly one window after the first hit: it has left the window
+    assert.equal(caps.tryAcquire(m), true);
+    assert.equal(caps.tryAcquire(m), false);
+    assert.equal(caps.tryAcquire('claude-opus'), true);
+    const blocked = new Caps(`${m}=0/1m`, { now: () => clock });
+    assert.equal(blocked.tryAcquire(m), false);
   });
 
   test('resolveModel', () => {

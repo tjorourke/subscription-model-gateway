@@ -3,11 +3,13 @@
 
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Caps } from './caps.js';
-import { complete } from './cli.js';
-import { HttpError, badRequest, notFound, rateLimited } from './errors.js';
-import { Limiter } from './limiter.js';
+import { complete, terminateActive } from './cli.js';
+import { HttpError, badRequest, notFound, rateLimited, unavailable } from './errors.js';
+import { Limiter, QueueFullError } from './limiter.js';
 import { MODELS, PROVIDERS, listModels, resolveModel } from './models.js';
 import { buildPrompt } from './prompt.js';
 
@@ -55,12 +57,18 @@ function sendJson(res, status, body) {
  *   now    clock used for caps (default Date.now)
  */
 export function createApp({ env = process.env, run, log = console.log, now = Date.now } = {}) {
-  const timeoutMs = intEnv(env.BRIDGE_TIMEOUT_MS, 300_000);
-  const caps = new Caps(env.BRIDGE_CAPS, now);
+  const timeoutMs = intEnv(env.BRIDGE_TIMEOUT_MS, 120_000);
+  const caps = new Caps(env.BRIDGE_CAPS, {
+    now,
+    stateFile: env.BRIDGE_CAPS_STATE || path.join(env.HOME || homedir(), '.cli-openai-bridge', 'caps.json'),
+  });
+  // Each limiter has its own waiting queue of at most BRIDGE_MAX_QUEUE requests.
+  const maxQueue = intEnv(env.BRIDGE_MAX_QUEUE, 32);
   const limiters = {
-    gemini: new Limiter(1), // one browser profile: strictly one at a time
-    shared: new Limiter(intEnv(env.BRIDGE_MAX_CONCURRENT, 4)),
+    gemini: new Limiter(1, maxQueue), // one browser profile: strictly one at a time
+    shared: new Limiter(intEnv(env.BRIDGE_MAX_CONCURRENT, 4), maxQueue),
   };
+  const capExceeded = (model) => rateLimited(`Local cap for model "${model}" has been reached`, 'local_cap_exceeded');
   const created = Math.floor(Date.now() / 1000);
 
   function modelList(provider) {
@@ -91,9 +99,8 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     ctx.model = requested === model ? model : `${requested}->${model}`;
     const prompt = buildPrompt(body.messages);
 
-    if (!caps.tryAcquire(model)) {
-      throw rateLimited(`Local cap for model "${model}" has been reached`, 'local_cap_exceeded');
-    }
+    // Early answer only: the cap slot itself is taken just before the CLI is dispatched.
+    if (!caps.available(model)) throw capExceeded(model);
 
     const abort = new AbortController();
     res.on('close', () => {
@@ -102,11 +109,15 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     const limiter = MODELS[model].provider === 'gemini' ? limiters.gemini : limiters.shared;
     let result;
     try {
-      result = await limiter.run(
-        () => complete({ model, prompt, env, timeoutMs, signal: abort.signal, run }),
-        abort.signal,
-      );
+      result = await limiter.run(() => {
+        // Out of the queue: a request that was dropped while waiting never gets here.
+        if (!caps.tryAcquire(model)) throw capExceeded(model);
+        return complete({ model, prompt, env, timeoutMs, signal: abort.signal, run });
+      }, abort.signal);
     } catch (error) {
+      if (error instanceof QueueFullError) {
+        throw unavailable('The bridge queue is full, try again later', 'bridge_busy');
+      }
       if (abort.signal.aborted && !(error instanceof HttpError)) {
         throw new HttpError(503, 'Client disconnected before the request ran', 'server_error', 'client_closed');
       }
@@ -216,7 +227,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.error(`cli-openai-bridge failed to start: ${error.message}`);
       process.exit(1);
     });
-    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close(() => process.exit(0)));
+    // Shutdown: stop accepting, stop the running CLIs (whole process groups), exit.
+    let stopping = false;
+    for (const sig of ['SIGINT', 'SIGTERM']) {
+      process.on(sig, async () => {
+        if (stopping) return;
+        stopping = true;
+        server.close();
+        await terminateActive();
+        process.exit(0);
+      });
+    }
   } catch (error) {
     console.error(error.message);
     process.exit(1);

@@ -59,7 +59,11 @@ Using a provider path with a model of a different provider returns 400. The tier
 
 - The messages are flattened into one plain-text prompt: system and developer messages first, then every other message in order, each labelled by role (`System:`, `User:`, `Assistant:`) and separated by blank lines. Only text parts of array content are used.
 - The prompt is written to the CLI's stdin. The CLI is started with `child_process.spawn` without a shell, in an empty temporary directory that is removed afterwards.
-- `gemini-web` calls are serialised (one browser profile). `claude` and `codex` calls share a concurrency limit.
+- Each CLI runs in its own process group. On a timeout, a client disconnect or bridge shutdown the whole group gets SIGTERM, then SIGKILL after a short grace period, so descendants of the CLI are stopped too. The shared `gemini-web` daemon is detached from the client's group and is never killed by the bridge. A descendant that keeps the output pipes open cannot hold up the reply.
+- On SIGTERM or SIGINT the bridge stops accepting connections, stops the running CLIs and exits.
+- `gemini-web` calls are serialised (one browser profile). `claude` and `codex` calls share a concurrency limit. Each of the two has a waiting queue of at most `BRIDGE_MAX_QUEUE` requests; when it is full the bridge answers 503 `bridge_busy`. A queued request whose client disconnects is dropped straight away.
+- stdout and stderr of a CLI are each capped at 8 MiB. Beyond that the CLI is stopped and the bridge answers 503 `cli_output_too_large`.
+- `gemini-web` keeps its current mode when the requested one cannot be selected, and reports the mode that answered in the `model` field of its JSON. The bridge checks that field against the requested tier (`carbon`, `neon`, `hydrogen`, or the equivalent consumer labels Pro, Thinking, Fast) and answers 503 `gemini_model_mismatch` when it differs, so that agentgateway fails over instead of returning a mislabelled answer.
 - Token usage is taken from the CLI output when present (claude), otherwise it is reported as zeros.
 
 ## Environment variables
@@ -69,14 +73,20 @@ Using a provider path with a model of a different provider returns 400. The tier
 | `BRIDGE_PORT` | `18780` | Listening port |
 | `BRIDGE_HOST` | `127.0.0.1` | Listening host. Non-loopback hosts are refused unless `BRIDGE_ALLOW_NONLOOPBACK=1` |
 | `BRIDGE_ALLOW_NONLOOPBACK` | unset | Set to `1` to allow a non-loopback `BRIDGE_HOST` |
-| `BRIDGE_TIMEOUT_MS` | `300000` | Per-request CLI timeout. The child is killed and 503 is returned |
+| `BRIDGE_TIMEOUT_MS` | `120000` | Per-request CLI timeout. The CLI's process group is killed and 503 is returned. Keep it below agentgateway's `backendRequestTimeout` (150s) |
 | `BRIDGE_MAX_CONCURRENT` | `4` | Maximum concurrent `claude` and `codex` runs |
+| `BRIDGE_MAX_QUEUE` | `32` | Maximum waiting requests per queue (one for `gemini-web`, one shared by `claude` and `codex`) |
 | `BRIDGE_CAPS` | unset (off) | Local caps, for example `gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h`. Units: `s`, `m`, `h`, `d` |
+| `BRIDGE_CAPS_STATE` | `~/.cli-openai-bridge/caps.json` | State file for the caps |
 | `GEMINI_WEB_BIN` | `gemini-web` | Binary name or path, resolved via `PATH` |
 | `CLAUDE_BIN` | `claude` | Binary name or path |
 | `CODEX_BIN` | `codex` | Binary name or path |
 
-Caps are a sliding window per model, held in memory only. When a cap is exceeded the bridge returns 429 without calling the CLI.
+Caps are a sliding window per model. When a cap is exceeded the bridge returns 429 without calling the CLI. A slot is taken immediately before the CLI is dispatched, after the request has left the queue, so a request that is dropped while waiting costs nothing.
+
+Cap acquisitions are persisted to `BRIDGE_CAPS_STATE` so that a restart does not reset the windows. The file is replaced atomically (temporary file, then rename) with mode 0600, and its directory is created with mode 0700. Unexpired entries are reloaded at startup; a missing or corrupt file simply means no history.
+
+`BRIDGE_CAPS` is validated at startup and the bridge refuses to start, with a message naming the entry, if a model name is unknown (use bridge model names, not tier aliases), a model is listed twice, the window is zero, or a number is not a plain safe integer. A count of `0` is allowed and blocks the model locally.
 
 ## Errors
 
@@ -88,15 +98,17 @@ Errors use the OpenAI shape `{"error":{"message":"...","type":"...","code":"..."
 | 404 | Unknown path, or unknown model (`code: "model_not_found"`) |
 | 405 | Wrong method on a known path |
 | 429 | The CLI reported a rate limit, quota or usage limit, or a local cap was exceeded |
-| 503 | Not signed in, binary missing, timeout, browser launch failure or any other CLI failure |
+| 503 | Not signed in, binary missing, timeout, browser launch failure, too much output (`cli_output_too_large`), full queue (`bridge_busy`), wrong Gemini model (`gemini_model_mismatch`) or any other CLI failure |
 
-`gemini-web` exit codes 3 (not signed in) and 4 (timed out) give 503 unless the output shows a rate limit, in which case 429 wins.
+A failure is classified as 429 only from the CLI's stderr and from structured error fields of its JSON (the `result` of a `claude` reply with `is_error`), never from answer text on stdout. Besides the usual wording (rate limit, quota, usage limit, too many requests), a numeric `429` and `resource_exhausted` or `RESOURCE_EXHAUSTED` count as rate limits.
+
+`gemini-web` exit codes 3 (not signed in) and 4 (timed out) give 503 unless stderr shows a rate limit, in which case 429 wins.
 
 CLI output is used only to classify a failure. It is never echoed in a response or written to the log. The log is one line per request: time, method, path, model, status and duration.
 
 ## agentgateway config and tier aliases
 
-`agentgateway.yaml` is a config for standalone [Solo Enterprise for agentgateway](https://docs.solo.io/agentgateway/standalone/latest/) v2026.12.2 that sits in front of the bridge. It defines two loopback gateways:
+`../agentgateway/agentgateway.yaml` is a config for standalone [Solo Enterprise for agentgateway](https://docs.solo.io/agentgateway/standalone/latest/) v2026.12.2 that sits in front of the bridge. It defines two loopback gateways:
 
 | Gateway | Address | Purpose |
 | --- | --- | --- |
@@ -113,34 +125,30 @@ Clients ask for a tier instead of a bridge model:
 | `medium` | `gemini-neon`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5` |
 | `low` | `gemini-hydrogen`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5` |
 
-Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 30 seconds (`consecutiveFailures: 1`), and the retry policy (7 attempts on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all four even if a target takes two attempts before it is evicted. Request and backend timeouts are 300 seconds, matching `BRIDGE_TIMEOUT_MS`. The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
+Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 30 seconds (`consecutiveFailures: 1`), and the retry policy (7 attempts on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all four even if a target takes two attempts before it is evicted. The backend timeout is 150 seconds per attempt, above the bridge's 120 second `BRIDGE_TIMEOUT_MS`, and the request timeout is 600 seconds across all retries. The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
 
 Two more models can be requested directly and go straight to OpenRouter: `image` (`google/gemini-nano-banana-3`) and `grok` (`x-ai/grok-4.7`). The bridge models themselves are internal, so they are reachable only through the aliases.
 
 The OpenRouter models read `OPENROUTER_API_KEY` from the environment of the agentgateway process. The bridge needs no key. Rate limits are not set in this file.
 
 ```sh
-~/.agentgateway/bin/agentgateway -f agentgateway.yaml
+~/.agentgateway/bin/agentgateway -f ../agentgateway/agentgateway.yaml
 ```
 
 ## Running under launchd
 
-`launchd/` holds two macOS LaunchAgents that start at login and are restarted if they exit (`RunAtLoad` and `KeepAlive`). The paths in them are absolute and assume this checkout lives at `/Users/tomorourke/code/cli-openai-bridge`.
+`../launchd/` holds two macOS LaunchAgents that start at login and are restarted if they exit (`RunAtLoad` and `KeepAlive`). The paths in them are absolute and assume the repository lives at `/Users/tomorourke/code/cli-model-gateway`.
 
 | Agent | Runs | Log |
 | --- | --- | --- |
-| `com.tomorourke.cli-openai-bridge` | `/opt/homebrew/bin/node src/server.js` on `127.0.0.1:18780` | `~/Library/Logs/cli-openai-bridge.log` |
-| `com.tomorourke.agentgateway-cli` | `scripts/run-agentgateway.sh` | `~/Library/Logs/agentgateway-cli.log` |
+| `com.tomorourke.cli-openai-bridge` | `/opt/homebrew/bin/node cli-openai-bridge/src/server.js` on `127.0.0.1:18780` | `~/Library/Logs/cli-openai-bridge.log` |
+| `com.tomorourke.agentgateway-cli` | `agentgateway/scripts/run-agentgateway.sh` | `~/Library/Logs/agentgateway-cli.log` |
 
-The bridge agent sets `BRIDGE_CAPS` to `gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h`. Once a Gemini model has used its allowance for the 5 hour window the bridge answers 429 without calling the CLI, and agentgateway fails over to the next target. Edit the plist and reload the agent to change the caps.
+The bridge agent sets `GEMINI_WEB_BIN` to `gemini-web/gemini-web.sh` in this repository and `BRIDGE_CAPS` to `gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h`. Once a Gemini model has used its allowance for the 5 hour window the bridge answers 429 without calling the CLI, and agentgateway fails over to the next target. Edit the plist and reload the agent to change the caps.
 
-`scripts/run-agentgateway.sh` sources `~/.config/agentgateway/env` if it exists (put `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY=...` there, and optionally `OPENROUTER_API_KEY=...`), falls back to a placeholder OpenRouter key so agentgateway still starts without one, creates `~/.config/agentgateway` so SQLite can create `data.db`, then runs `~/.agentgateway/bin/agentgateway -f agentgateway.yaml`. Set `AGENTGATEWAY_BIN` to use a different binary and `AGENTGATEWAY_CONFIG` to use a different config file. Keep the env file private (`chmod 600`). With the placeholder key the OpenRouter targets fail, and the bridge models work as normal.
+`agentgateway/scripts/run-agentgateway.sh` sets `umask 077`, reads `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` and optionally `OPENROUTER_API_KEY` from `~/.config/agentgateway/env` if it exists (the file is parsed, never executed, and must be a regular file that only you can access), falls back to a placeholder OpenRouter key so agentgateway still starts without one, creates `~/.config/agentgateway` so SQLite can create `data.db`, then runs `~/.agentgateway/bin/agentgateway -f` with the `agentgateway.yaml` in its parent directory. Set `AGENTGATEWAY_BIN` to use a different binary and `AGENTGATEWAY_CONFIG` to use a different config file. With the placeholder key the OpenRouter targets fail, and the bridge models work as normal.
 
-```sh
-cp launchd/*.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tomorourke.cli-openai-bridge.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tomorourke.agentgateway-cli.plist
-```
+Install or refresh both agents with `scripts/install-macos.sh` from the repository root (see the top-level README).
 
 To stop one, use `launchctl bootout gui/$(id -u)/<label>`.
 
@@ -150,4 +158,4 @@ To stop one, use `launchctl bootout gui/$(id -u)/<label>`.
 npm test           # node --test
 ```
 
-The tests use `node:test` and `node:assert`. They never call the real CLIs: the three `*_BIN` variables point at `fixtures/fake-cli.js`, a stand-in that reports how it was invoked and can simulate failures, and a few tests inject a fake runner through `createApp({ run })`.
+The tests use `node:test` and `node:assert`. They never call the real CLIs: the three `*_BIN` variables point at `fixtures/fake-cli.js`, a stand-in that reports how it was invoked and can simulate failures, and a few tests inject a fake runner through `createApp({ run })`. `test/run-agentgateway.test.js` runs the agentgateway run script and the `gemini-web` launcher against stand-in binaries with a scratch `HOME`.

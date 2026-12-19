@@ -7,34 +7,94 @@ import path from 'node:path';
 import { rateLimited, unavailable } from './errors.js';
 import { MODELS } from './models.js';
 
-const RATE_LIMIT_RE = /rate[\s_-]?limit|quota|usage limit|limit reached|resource[\s_-]?exhausted|too many requests/i;
+// Classification only looks at stderr and structured error fields, never at answer text.
+const RATE_LIMIT_RE = /rate[\s_-]?limit|quota|usage limit|limit reached|resource[\s_-]?exhausted|too many requests|\b429\b/i;
 const AUTH_RE = /not signed in|not logged in|sign in|log ?in|unauthori[sz]ed|authenticat|invalid api key|\b401\b|\b403\b/i;
 const KILL_GRACE_MS = 2000;
+// How long to wait for the pipes to close once the CLI itself has exited.
+const PIPE_DRAIN_MS = 500;
+export const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+// Kill functions of the CLIs that are currently running, for shutdown.
+const active = new Set();
+
+/** Signal a whole process group, falling back to the single process. Never throws. */
+function signalGroup(child, sig) {
+  if (!child.pid) return;
+  try {
+    process.kill(-child.pid, sig);
+  } catch {
+    try {
+      child.kill(sig);
+    } catch {
+      // already gone
+    }
+  }
+}
 
 /**
- * Run a binary without a shell, writing `input` to stdin.
- * Resolves (never rejects) with { code, signal, stdout, stderr, timedOut, aborted, spawnError }.
+ * Stop every running CLI: SIGTERM to each process group, then SIGKILL to whatever
+ * is left after `graceMs`. Resolves once all of them have been reaped.
  */
-export function runCli({ bin, args, input, cwd, timeoutMs, signal }) {
+export async function terminateActive(graceMs = KILL_GRACE_MS) {
+  if (active.size === 0) return;
+  const entries = [...active];
+  for (const entry of entries) entry.signal('SIGTERM');
+  let timer;
+  const grace = new Promise((resolve) => {
+    timer = setTimeout(resolve, graceMs);
+  });
+  await Promise.race([Promise.all(entries.map((entry) => entry.exited)), grace]);
+  clearTimeout(timer);
+  // Descendants may have ignored SIGTERM even when the CLI itself has exited.
+  for (const entry of entries) if (active.has(entry)) entry.signal('SIGKILL');
+}
+
+/**
+ * Run a binary without a shell, writing `input` to stdin. The child leads its own
+ * process group, so a timeout, an abort or an output overflow stops its descendants too.
+ * Resolves (never rejects) with
+ * { code, signal, stdout, stderr, timedOut, aborted, overflow, spawnError }, even
+ * when a descendant keeps the output pipes open after the CLI has exited.
+ */
+export function runCli({ bin, args, input, cwd, timeoutMs, signal, maxOutputBytes = MAX_OUTPUT_BYTES }) {
   return new Promise((resolve) => {
+    const base = { code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false, overflow: false };
     let child;
     try {
-      child = spawn(bin, args, { cwd, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawn(bin, args, { cwd, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
-      resolve({ code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false, spawnError: error });
+      resolve({ ...base, spawnError: error });
       return;
     }
 
     const out = [];
     const err = [];
+    let outBytes = 0;
+    let errBytes = 0;
     let timedOut = false;
     let aborted = false;
+    let overflow = false;
     let spawnError = null;
+    let killing = false;
     let killTimer = null;
+    let drainTimer = null;
+    let exit = null;
+    let settled = false;
+    let markExited;
+    const entry = {
+      signal: (sig) => signalGroup(child, sig),
+      exited: new Promise((done) => {
+        markExited = done;
+      }),
+    };
+    active.add(entry);
 
     const kill = () => {
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
+      if (killing || exit) return;
+      killing = true;
+      signalGroup(child, 'SIGTERM');
+      killTimer = setTimeout(() => signalGroup(child, 'SIGKILL'), KILL_GRACE_MS);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -44,31 +104,74 @@ export function runCli({ bin, args, input, cwd, timeoutMs, signal }) {
       aborted = true;
       kill();
     };
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
 
-    child.stdout.on('data', (chunk) => out.push(chunk));
-    child.stderr.on('data', (chunk) => err.push(chunk));
-    child.stdin.on('error', () => {}); // EPIPE if the child exits before reading stdin
-    child.on('error', (error) => {
-      spawnError = error;
-    });
-    child.on('close', (code, sig) => {
+    const finish = (pipesClosed) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
+      clearTimeout(drainTimer);
       signal?.removeEventListener('abort', onAbort);
+      // Leftover descendants: after a forced stop, or when something still holds the pipes.
+      if (child.pid && (killing || !pipesClosed)) signalGroup(child, 'SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      active.delete(entry);
+      markExited();
       resolve({
-        code,
-        signal: sig,
+        code: exit?.code ?? null,
+        signal: exit?.signal ?? null,
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: Buffer.concat(err).toString('utf8'),
         timedOut,
         aborted,
+        overflow,
         spawnError,
       });
+    };
+
+    const collect = (chunks, chunk, total) => {
+      if (overflow) return total;
+      if (total + chunk.length > maxOutputBytes) {
+        overflow = true;
+        kill();
+        return total;
+      }
+      chunks.push(chunk);
+      return total + chunk.length;
+    };
+    child.stdout.on('data', (chunk) => {
+      outBytes = collect(out, chunk, outBytes);
     });
+    child.stderr.on('data', (chunk) => {
+      errBytes = collect(err, chunk, errBytes);
+    });
+    child.stdout.on('error', () => {});
+    child.stderr.on('error', () => {});
+    child.stdin.on('error', () => {}); // EPIPE if the child exits before reading stdin
+    child.on('error', (error) => {
+      spawnError = error;
+      if (!child.pid) finish(true); // never started, so there will be no exit
+    });
+    child.on('exit', (code, sig) => {
+      exit = { code, signal: sig };
+      // Do not wait for the full grace period once the CLI itself is gone.
+      if (killing) {
+        clearTimeout(killTimer);
+        signalGroup(child, 'SIGKILL');
+      }
+      drainTimer = setTimeout(() => finish(false), PIPE_DRAIN_MS);
+    });
+    child.on('close', (code, sig) => {
+      exit ??= { code, signal: sig };
+      finish(true);
+    });
+
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
     child.stdin.end(input);
   });
 }
@@ -102,11 +205,12 @@ export function mapUsage(usage) {
 
 /**
  * Build the HttpError for a failed run. Messages are fixed strings: CLI output is
- * only used for classification and is never echoed back or logged.
+ * only used for classification and is never echoed back or logged. Only stderr and
+ * `detail` (a structured error field of the CLI's JSON) are inspected, never stdout.
  */
 function failure(provider, result, detail = '') {
   const name = { gemini: 'gemini-web', claude: 'claude', codex: 'codex' }[provider];
-  const text = `${result.stderr}\n${result.stdout}\n${detail}`;
+  const text = `${result.stderr}\n${detail}`;
 
   if (result.spawnError) {
     if (result.spawnError.code === 'ENOENT') {
@@ -116,6 +220,7 @@ function failure(provider, result, detail = '') {
   }
   if (result.timedOut) return unavailable(`${name} CLI timed out and was stopped`, 'cli_timeout');
   if (result.aborted) return unavailable(`${name} CLI was stopped because the client disconnected`, 'client_closed');
+  if (result.overflow) return unavailable(`${name} CLI produced too much output and was stopped`, 'cli_output_too_large');
   if (RATE_LIMIT_RE.test(text)) {
     return rateLimited(`${name} CLI reported a rate limit or usage limit`, 'rate_limit_exceeded');
   }
@@ -130,15 +235,31 @@ function failure(provider, result, detail = '') {
   return unavailable(`${name} CLI failed`, 'cli_error');
 }
 
+// gemini-web --json reports the mode that actually answered in "model": the picker
+// label (for example "Gemini 4 Carbon", or "Pro" on consumer accounts). It keeps the
+// current mode when the requested one cannot be selected, so the label is checked.
+const GEMINI_MODE_LABELS = {
+  carbon: /\b(carbon|pro)\b/i,
+  neon: /\b(neon|thinking)\b/i,
+  hydrogen: /\b(hydrogen|fast)\b/i,
+};
+
+export function geminiModeMatches(cliModel, reported) {
+  return typeof reported === 'string' && GEMINI_MODE_LABELS[cliModel]?.test(reported) === true;
+}
+
 const PROVIDERS = {
   gemini: {
     binEnv: 'GEMINI_WEB_BIN',
     defaultBin: 'gemini-web',
     args: (cliModel) => ['--model', cliModel, '--json'],
-    async parse(result) {
+    async parse(result, _outFile, cliModel) {
       if (result.code !== 0) throw failure('gemini', result);
       const json = parseJson(result.stdout);
       if (!json || typeof json.response !== 'string') throw failure('gemini', result);
+      if (!geminiModeMatches(cliModel, json.model)) {
+        throw unavailable('gemini-web answered with a different model from the one requested', 'gemini_model_mismatch');
+      }
       return { text: json.response, usage: mapUsage(json.usage) };
     },
   },
@@ -192,8 +313,8 @@ export async function complete({ model, prompt, env, timeoutMs, signal, run = ru
     await mkdir(cwd);
     const outFile = path.join(scratch, 'last-message.txt');
     const result = await run({ bin, args: spec.args(cliModel, outFile), input: prompt, cwd, timeoutMs, signal, provider });
-    if (result.spawnError || result.timedOut || result.aborted) throw failure(provider, result);
-    return await spec.parse(result, outFile);
+    if (result.spawnError || result.timedOut || result.aborted || result.overflow) throw failure(provider, result);
+    return await spec.parse(result, outFile, cliModel);
   } finally {
     await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }

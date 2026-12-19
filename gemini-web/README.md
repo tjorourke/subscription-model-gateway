@@ -6,9 +6,12 @@ stored in code or git.
 
 ## Install
 
-    cd ~/code/gemini-web-cli
-    npm install
-    mkdir -p ~/.local/bin && cp gemini-web.sh ~/.local/bin/gemini-web && chmod +x ~/.local/bin/gemini-web
+    cd ~/code/cli-model-gateway/gemini-web
+    npm ci --omit=dev
+    mkdir -p ~/.local/bin && ln -sf "$PWD/gemini-web.sh" ~/.local/bin/gemini-web
+
+`gemini-web.sh` runs the `bin/gemini-web.js` in its own directory and follows symlinks,
+so link it instead of copying it.
 
 `~/.local/bin` must be on PATH.
 

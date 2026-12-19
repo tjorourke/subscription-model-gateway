@@ -23,6 +23,9 @@ gemini-web | claude | codex   (local CLIs, one run per request)
 | `gemini-web/` | `gemini-web` CLI, which drives gemini.google.com with Playwright and a local browser profile. |
 | `agentgateway/` | `agentgateway.yaml` and `scripts/run-agentgateway.sh`. |
 | `launchd/` | LaunchAgents for the bridge and for agentgateway. |
+| `scripts/` | `install-macos.sh`, which installs and restarts the LaunchAgents. |
+
+This repository is the canonical runtime: the LaunchAgents, the run script and the `gemini-web` launcher all run the code in `/Users/tomorourke/code/cli-model-gateway`. The earlier standalone checkouts (`~/code/cli-openai-bridge` and `~/code/gemini-web-cli`) are no longer used.
 
 Everything listens on loopback only. Remote access goes through Tailscale (see below).
 
@@ -45,17 +48,25 @@ Clients request an alias, not a concrete model:
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
 | `grok` | OpenRouter `x-ai/grok-4.7` (direct) |
 
-`high`, `medium` and `low` are virtual models with failover. One 429 or 5xx evicts a target for 30 seconds, and the retry policy (7 attempts) moves the same request to the next target, so a single request can cascade through all four. Timeouts are 300 seconds.
+`high`, `medium` and `low` are virtual models with failover. One 429 or 5xx evicts a target for 30 seconds, and the retry policy (7 attempts) moves the same request to the next target, so a single request can cascade through all four.
+
+Timeouts form a hierarchy, so that a hung CLI fails over instead of using up the whole request:
+
+| Setting | Value | Bounds |
+| --- | --- | --- |
+| `BRIDGE_TIMEOUT_MS` (bridge) | 120 seconds | one CLI run, after which the bridge stops it and answers 503 |
+| `llm.policies.timeout.backendRequestTimeout` | 150 seconds | one attempt against one target |
+| `llm.policies.timeout.requestTimeout` | 600 seconds | the whole request, across all retries |
 
 ## Setup on macOS
 
 Requirements: Node.js 20 or later (the LaunchAgent expects `/opt/homebrew/bin/node`), Google Chrome, and the `claude` and `codex` CLIs signed in.
 
-1. Install `gemini-web` and sign in once:
+1. Install `gemini-web` and sign in once. The launcher is linked, not copied, so it always runs the code in this repository:
 
    ```sh
-   cd gemini-web && npm install
-   mkdir -p ~/.local/bin && cp gemini-web.sh ~/.local/bin/gemini-web && chmod +x ~/.local/bin/gemini-web
+   cd gemini-web && npm ci --omit=dev
+   mkdir -p ~/.local/bin && ln -sf "$PWD/gemini-web.sh" ~/.local/bin/gemini-web
    gemini-web login
    ```
 
@@ -63,22 +74,32 @@ Requirements: Node.js 20 or later (the LaunchAgent expects `/opt/homebrew/bin/no
 
 3. Create the env file (next section).
 
-4. Install the LaunchAgents (see launchd).
+4. Install the LaunchAgents:
 
-Note: the launcher `gemini-web.sh`, the run script and the plists contain absolute paths to the original checkouts (`~/code/gemini-web-cli` and `~/code/cli-openai-bridge`). Adjust them if you run from this repository instead, or set `AGENTGATEWAY_CONFIG` and `AGENTGATEWAY_BIN` for the run script.
+   ```sh
+   scripts/install-macos.sh
+   ```
+
+`scripts/install-macos.sh` can be run again at any time, for example after pulling changes. It checks Node.js and the agentgateway binary, runs `npm ci --omit=dev` in `gemini-web` if `node_modules` is missing, lints both plists, copies them to `~/Library/LaunchAgents`, restarts both agents, stops the `gemini-web` daemon so that it reloads its code, and sets `~/.gemini-web-cli` to mode 0700 with 0600 files. It does not read or print secrets.
+
+The plists contain the absolute path `/Users/tomorourke/code/cli-model-gateway`; the install script refuses to run from any other location. `run-agentgateway.sh` uses the `agentgateway.yaml` in its parent directory, and `gemini-web.sh` runs the `bin/gemini-web.js` beside it. Set `AGENTGATEWAY_CONFIG` or `AGENTGATEWAY_BIN` to override the run script.
 
 ## Env file
 
-Secrets live outside the repository in `~/.config/agentgateway/env`, which `run-agentgateway.sh` sources without printing anything:
+Secrets live outside the repository in `~/.config/agentgateway/env`:
 
 ```sh
-mkdir -p ~/.config/agentgateway
-cat > ~/.config/agentgateway/env <<'ENV'
+(
+  umask 077
+  mkdir -p ~/.config/agentgateway
+  cat > ~/.config/agentgateway/env <<'ENV'
 ENTERPRISE_AGENTGATEWAY_LICENSE_KEY=<your licence key>
 OPENROUTER_API_KEY=<optional>
 ENV
-chmod 600 ~/.config/agentgateway/env
+)
 ```
+
+`run-agentgateway.sh` reads this file as data and never executes it. Only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` and `OPENROUTER_API_KEY` are used; the value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
 
 `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` is required. `OPENROUTER_API_KEY` is optional: without it a placeholder is used, the OpenRouter targets fail and the CLI-backed models work as normal. Never put either key in `agentgateway.yaml` or commit them. The `.gitignore` excludes env files, keys and databases.
 
@@ -89,14 +110,7 @@ chmod 600 ~/.config/agentgateway/env
 | `com.tomorourke.cli-openai-bridge` | the bridge on `127.0.0.1:18780` | `~/Library/Logs/cli-openai-bridge.log` |
 | `com.tomorourke.agentgateway-cli` | `run-agentgateway.sh` | `~/Library/Logs/agentgateway-cli.log` |
 
-Both start at login and are restarted if they exit.
-
-```sh
-plutil -lint launchd/*.plist
-cp launchd/*.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tomorourke.cli-openai-bridge.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tomorourke.agentgateway-cli.plist
-```
+Both start at login and are restarted if they exit. `scripts/install-macos.sh` installs and restarts them. The bridge agent runs `cli-openai-bridge/src/server.js` from this repository with `GEMINI_WEB_BIN` set to `gemini-web/gemini-web.sh`.
 
 To stop one: `launchctl bootout gui/$(id -u)/<label>`.
 
@@ -112,11 +126,13 @@ tailscale serve status
 
 Clients on the tailnet then use `https://<machine>.<tailnet>.ts.net:8448/v1` as the OpenAI base URL, and the UI is at `https://<machine>.<tailnet>.ts.net:8449/`.
 
+Note: neither the proxy nor the UI has any authentication of its own. Once served this way, every device and user that your tailnet access controls allow to reach these ports can use the models and change the gateway through the UI. Access control is entirely the tailnet's, so restrict both ports with Tailscale grants or ACLs.
+
 ## Running tests
 
 ```sh
-cd cli-openai-bridge && npm test                 # no dependencies needed
-cd gemini-web && npm install && npm test
+(cd cli-openai-bridge && npm test)           # no dependencies needed
+(cd gemini-web && npm ci && npm test)
 ```
 
 Neither test suite calls the real CLIs or a real browser session.

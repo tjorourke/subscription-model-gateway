@@ -6,10 +6,10 @@
 	<string>com.tomorourke.agentgateway-cli</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/tomorourke/code/cli-openai-bridge/scripts/run-agentgateway.sh</string>
+		<string>/Users/tomorourke/code/cli-model-gateway/agentgateway/scripts/run-agentgateway.sh</string>
 	</array>
 	<key>WorkingDirectory</key>
-	<string>/Users/tomorourke/code/cli-openai-bridge</string>
+	<string>/Users/tomorourke/code/cli-model-gateway/agentgateway</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>

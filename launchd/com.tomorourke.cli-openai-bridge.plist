@@ -7,10 +7,10 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/opt/homebrew/bin/node</string>
-		<string>/Users/tomorourke/code/cli-openai-bridge/src/server.js</string>
+		<string>/Users/tomorourke/code/cli-model-gateway/cli-openai-bridge/src/server.js</string>
 	</array>
 	<key>WorkingDirectory</key>
-	<string>/Users/tomorourke/code/cli-openai-bridge</string>
+	<string>/Users/tomorourke/code/cli-model-gateway/cli-openai-bridge</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
@@ -21,6 +21,8 @@
 		<string>127.0.0.1</string>
 		<key>BRIDGE_PORT</key>
 		<string>18780</string>
+		<key>GEMINI_WEB_BIN</key>
+		<string>/Users/tomorourke/code/cli-model-gateway/gemini-web/gemini-web.sh</string>
 		<key>BRIDGE_CAPS</key>
 		<string>gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h</string>
 	</dict>

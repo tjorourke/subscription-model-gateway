@@ -22,6 +22,9 @@
 #     priority, so one request can cascade gemini -> claude -> codex -> openrouter.
 #   - retry.attempts is 7 so a single cold request can reach all 4 failover
 #     priorities even if an endpoint takes 2 attempts before it is evicted.
+#   - Timeouts (llm.policies.timeout, TimeoutPolicy in the config schema):
+#     backendRequestTimeout bounds one attempt and sits above the bridge's own
+#     120s CLI timeout; requestTimeout bounds the request across all retries.
 #   - The UI is served on its own loopback gateway (127.0.0.1:18791), separate
 #     from the LLM proxy gateway (127.0.0.1:18790).
 #   - No rate limits here on purpose.
@@ -55,9 +58,12 @@ llm:
     retry:
       attempts: 7
       codes: [429, 500, 502, 503, 504]
+    # Timeout hierarchy: the bridge stops a CLI after 120s (BRIDGE_TIMEOUT_MS) and
+    # answers 503, each backend attempt may take 150s, and the whole request,
+    # across all retries, may take 600s.
     timeout:
-      requestTimeout: 300s
-      backendRequestTimeout: 300s
+      requestTimeout: 600s
+      backendRequestTimeout: 150s
 
   models:
     # --- cli-openai-bridge: Gemini CLI -------------------------------------
