@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# End-to-end smoke test of the running stack: each backend through the bridge, the
+# virtual tiers through agentgateway, streaming, the UI and the model list.
+# Prints one PASS/FAIL line per check and exits non-zero if any check failed.
+#
+# It sends real prompts ("Reply with OK") through the real CLIs, so it uses a little
+# subscription quota. It sends no credentials and never prints any secret.
+#
+# Optional overrides: BRIDGE_URL, GATEWAY_URL, UI_URL, SMOKE_TIMEOUT (seconds).
+set -uo pipefail
+
+bridge="${BRIDGE_URL:-http://127.0.0.1:18780}"
+ts_gateway="https://toms-mac-mini-2.tail6aa58b.ts.net:8448"
+ts_ui="https://toms-mac-mini-2.tail6aa58b.ts.net:8449"
+local_gateway="http://127.0.0.1:18790"
+local_ui="http://127.0.0.1:18791"
+timeout="${SMOKE_TIMEOUT:-180}"
+prompt="Reply with OK"
+
+command -v curl >/dev/null || { echo "smoke-test: curl is required" >&2; exit 2; }
+command -v node >/dev/null || { echo "smoke-test: node is required" >&2; exit 2; }
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+body="$tmp/body"
+
+passed=0
+failed=0
+pass() { passed=$((passed + 1)); echo "PASS  $1"; }
+fail() { failed=$((failed + 1)); echo "FAIL  $1"; }
+
+# http_code <curl arguments...>: writes the response body to $body, prints the status
+# code ("000" when there was no HTTP answer at all).
+http_code() {
+  local code
+  : > "$body"
+  code="$(curl -sS -o "$body" -w '%{http_code}' --max-time "$timeout" "$@" 2>/dev/null)" || true
+  echo "${code:-000}"
+}
+
+# json_payload <model> [stream]: the chat completion request body.
+json_payload() {
+  node -e '
+    const [model, prompt, stream] = process.argv.slice(1);
+    const body = { model, messages: [{ role: "user", content: prompt }] };
+    if (stream === "stream") body.stream = true;
+    process.stdout.write(JSON.stringify(body));
+  ' "$1" "$prompt" "${2:-}"
+}
+
+# completion_model: prints the "model" of the completion in $body if its content is a
+# non-empty string, otherwise fails.
+completion_model() {
+  node -e '
+    const json = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const content = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+    if (typeof content !== "string" || content.trim() === "") process.exit(1);
+    process.stdout.write(String(json.model));
+  ' "$body" 2>/dev/null
+}
+
+# error_code: the OpenAI-style error code or type in $body, if there is one.
+error_code() {
+  node -e '
+    try {
+      const error = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).error;
+      if (error) process.stdout.write(" (" + String(error.code || error.type || "error") + ")");
+    } catch {}
+  ' "$body" 2>/dev/null
+}
+
+# check_chat <label> <url> <model>: HTTP 200 and non-empty content.
+check_chat() {
+  local label="$1" url="$2" model="$3" code returned
+  code="$(http_code -H 'Content-Type: application/json' -d "$(json_payload "$model")" "$url")"
+  if [ "$code" != "200" ]; then
+    fail "$label: HTTP $code$(error_code)"
+  elif returned="$(completion_model)"; then
+    pass "$label: HTTP 200, returned model: $returned"
+  else
+    fail "$label: HTTP 200 but the content was empty or unreadable"
+  fi
+}
+
+reachable() {
+  curl -sS -o /dev/null --connect-timeout 5 --max-time 15 "$1" 2>/dev/null
+}
+
+# --- 1. Each backend through the bridge directly -------------------------------
+echo "Bridge: $bridge"
+for model in gemini-carbon gemini-neon gemini-hydrogen; do
+  check_chat "bridge $model" "$bridge/gemini/v1/chat/completions" "$model"
+done
+for model in claude-opus claude-sonnet; do
+  check_chat "bridge $model" "$bridge/claude/v1/chat/completions" "$model"
+done
+check_chat "bridge codex-astra" "$bridge/codex/v1/chat/completions" "codex-astra"
+
+# --- 2. Gateway: Tailscale URL, or loopback when it cannot be reached ---------------
+if [ -n "${GATEWAY_URL:-}" ]; then
+  gateway="$GATEWAY_URL"
+elif reachable "$ts_gateway/v1/models"; then
+  gateway="$ts_gateway"
+else
+  gateway="$local_gateway"
+  echo "note: $ts_gateway is unreachable, using $local_gateway"
+fi
+echo "Gateway: $gateway"
+
+for tier in high medium low; do
+  check_chat "gateway $tier" "$gateway/v1/chat/completions" "$tier"
+done
+
+# --- 3. Streaming on low --------------------------------------------------------
+code="$(http_code -N -H 'Content-Type: application/json' -d "$(json_payload low stream)" "$gateway/v1/chat/completions")"
+if [ "$code" = "200" ] && grep -q 'data: \[DONE\]' "$body"; then
+  pass "gateway low stream: HTTP 200, body contains data: [DONE]"
+elif [ "$code" = "200" ]; then
+  fail "gateway low stream: HTTP 200 but no data: [DONE] in the body"
+else
+  fail "gateway low stream: HTTP $code$(error_code)"
+fi
+
+# --- 4. UI ----------------------------------------------------------------------
+if [ -n "${UI_URL:-}" ]; then
+  ui="$UI_URL"
+elif reachable "$ts_ui/ui"; then
+  ui="$ts_ui"
+else
+  ui="$local_ui"
+  echo "note: $ts_ui is unreachable, using $local_ui"
+fi
+code="$(http_code -L "$ui/ui")"
+if [ "$code" = "200" ]; then pass "GET $ui/ui: HTTP 200"; else fail "GET $ui/ui: HTTP $code"; fi
+
+# --- 5. Model list ----------------------------------------------------------------
+code="$(http_code "$gateway/v1/models")"
+if [ "$code" != "200" ]; then
+  fail "GET $gateway/v1/models: HTTP $code"
+elif missing="$(node -e '
+    const ids = (JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).data || []).map((m) => m.id);
+    const missing = ["high", "medium", "low"].filter((id) => !ids.includes(id));
+    process.stdout.write(missing.join(", "));
+    process.exit(missing.length ? 1 : 0);
+  ' "$body" 2>/dev/null)"; then
+  pass "GET $gateway/v1/models: lists high, medium, low"
+else
+  fail "GET $gateway/v1/models: missing ${missing:-high, medium, low (unreadable answer)}"
+fi
+
+echo
+echo "$passed passed, $failed failed"
+[ "$failed" -eq 0 ]

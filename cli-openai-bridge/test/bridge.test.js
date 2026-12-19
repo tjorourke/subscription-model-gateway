@@ -6,15 +6,16 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Caps, parseCaps } from '../src/caps.js';
-import { geminiModeMatches, runCli } from '../src/cli.js';
+import { geminiModeMatches, geminiReportedMode, runCli } from '../src/cli.js';
 import { Limiter, QueueFullError } from '../src/limiter.js';
 import { resolveModel } from '../src/models.js';
 import { buildPrompt } from '../src/prompt.js';
-import { createApp, isLoopback, start } from '../src/server.js';
+import { createApp, isLoopback, portEnv, start } from '../src/server.js';
 
 // Every CLI binary points at the fake, so no real CLI is ever called.
 const FAKE = fileURLToPath(new URL('../fixtures/fake-cli.js', import.meta.url));
 const SERVER = fileURLToPath(new URL('../src/server.js', import.meta.url));
+const CLI_MODULE = new URL('../src/cli.js', import.meta.url).href;
 // Scratch directory for state files and PID files; nothing is written to the home directory.
 const TMP = mkdtempSync(path.join(tmpdir(), 'cli-openai-bridge-test-'));
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -147,17 +148,19 @@ describe('bridge', () => {
     assert.equal(json.choices[0].message.role, 'assistant');
     assert.equal(json.choices[0].finish_reason, 'stop');
     assert.deepEqual(json.usage, { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
-    assert.deepEqual(info.args, ['--model', 'carbon', '--json']);
+    // --timeout 100: gemini-web gives up by itself before the bridge's 120 s kill.
+    assert.deepEqual(info.args, ['--model', 'carbon', '--json', '--timeout', '100']);
     assert.equal(info.prompt, 'User: Hello');
   });
 
-  test('claude chat completion maps usage and disables tools', async () => {
+  test('claude chat completion maps usage, disables tools and loads no MCP servers', async () => {
     const { status, json, info } = await chat(app, '/v1/chat/completions', chatBody('claude-opus'));
     assert.equal(status, 200);
     assert.equal(json.model, 'claude-opus');
     assert.deepEqual(info.args, [
-      '-p', '--model', 'opus', '--output-format', 'json', '--tools', '', '--no-session-persistence',
+      '-p', '--model', 'opus', '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
     ]);
+    assert.equal(info.args.includes('--mcp-config'), false);
     assert.deepEqual(json.usage, { prompt_tokens: 13, completion_tokens: 7, total_tokens: 20 });
   });
 
@@ -166,7 +169,7 @@ describe('bridge', () => {
     assert.equal(status, 200);
     assert.equal(json.model, 'codex-astra');
     assert.deepEqual(info.args, [
-      'exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-m', 'gpt-6.3-astra', '-o', info.outFile, '-',
+      'exec', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '-s', 'read-only', '-m', 'gpt-6.3-astra', '-o', info.outFile, '-',
     ]);
     assert.ok(info.outFile);
     assert.equal(existsSync(info.outFile), false, 'tmpfile should be deleted');
@@ -185,7 +188,7 @@ describe('bridge', () => {
     const { status, json, info } = await chat(app, '/v1/chat/completions', chatBody('Gemini-HYDROGEN'));
     assert.equal(status, 200);
     assert.equal(json.model, 'Gemini-HYDROGEN');
-    assert.deepEqual(info.args, ['--model', 'hydrogen', '--json']);
+    assert.deepEqual(info.args, ['--model', 'hydrogen', '--json', '--timeout', '100']);
   });
 
   test('every model maps to the right CLI model', async () => {
@@ -210,7 +213,7 @@ describe('bridge', () => {
       assert.equal(status, 200);
       assert.equal(json.model, tier);
       assert.equal(info.provider, 'gemini');
-      assert.deepEqual(info.args, ['--model', cliModel, '--json']);
+      assert.deepEqual(info.args, ['--model', cliModel, '--json', '--timeout', '100']);
     }
   });
 
@@ -591,6 +594,132 @@ describe('failure modes needing their own server', () => {
     }
   });
 
+  test('BRIDGE_MAX_QUEUE=0: nothing waits, a busy bridge answers 503 bridge_busy at once', async () => {
+    const releases = [];
+    const run = (options) => new Promise((resolve) => releases.push(() => resolve(okRun()(options))));
+    const app = await launch({ BRIDGE_MAX_QUEUE: '0' }, { run });
+    try {
+      const running = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      await waitFor(() => releases.length === 1);
+      assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-neon')), 503, 'bridge_busy');
+      releases[0]();
+      assert.equal((await running).status, 200);
+      // Free again: the next request starts straight away.
+      const next = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      await waitFor(() => releases.length === 2);
+      releases[1]();
+      assert.equal((await next).status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('the deadline includes queue time: the CLI gets only what is left of it', async () => {
+    const timeouts = [];
+    const run = async (options) => {
+      timeouts.push(options.timeoutMs);
+      await sleep(250);
+      return okRun()(options);
+    };
+    const app = await launch({ BRIDGE_TIMEOUT_MS: '2000' }, { run });
+    try {
+      const first = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      await waitFor(() => timeouts.length === 1);
+      const second = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      assert.equal((await first).status, 200);
+      assert.equal((await second).status, 200);
+      assert.ok(timeouts[0] > 1900 && timeouts[0] <= 2000, `first got ${timeouts[0]}`);
+      // The second request waited for most of the first one's 250 ms.
+      assert.ok(timeouts[1] > 1000 && timeouts[1] <= 1850, `second got ${timeouts[1]}`);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('a request whose deadline passed in the queue -> 503 bridge_busy without calling the CLI', async () => {
+    let calls = 0;
+    const run = async (options) => {
+      calls += 1;
+      await sleep(400); // longer than the whole deadline of the request queued behind it
+      return okRun()(options);
+    };
+    const app = await launch({ BRIDGE_TIMEOUT_MS: '150', BRIDGE_CAPS: 'gemini-neon=5/1h', BRIDGE_CAPS_STATE: path.join(TMP, 'deadline-caps.json') }, { run });
+    try {
+      const first = app.post('/v1/chat/completions', chatBody('gemini-neon'));
+      await waitFor(() => calls === 1);
+      const queued = await chat(app, '/v1/chat/completions', chatBody('gemini-neon'));
+      assertError(queued, 503, 'bridge_busy');
+      assert.equal((await first).status, 200);
+      assert.equal(calls, 1, 'the expired request must not reach the CLI');
+      // It did not use up a cap slot either: 4 of 5 are left.
+      for (let i = 0; i < 4; i += 1) assert.equal((await app.post('/v1/chat/completions', chatBody('gemini-neon'))).status, 200);
+      assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-neon')), 429, 'local_cap_exceeded');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('keep-alive timeouts sit above the gateway\'s pooled connection reuse', async () => {
+    const { server } = createApp({ env: FAKE_ENV, log: () => {} });
+    assert.equal(server.keepAliveTimeout, 120_000);
+    assert.equal(server.headersTimeout, 125_000);
+  });
+
+  test('process exit kills active CLI process groups synchronously', async () => {
+    const pidFile = newPidFile();
+    // A stand-in bridge: starts a CLI with a descendant, then dies of an uncaught exception.
+    const script = `
+      import { readFileSync } from 'node:fs';
+      import { runCli } from ${JSON.stringify(CLI_MODULE)};
+      runCli({ bin: ${JSON.stringify(FAKE)}, args: ['-p'], input: ${JSON.stringify(`[[fake:tree-hang]] [[pidfile:${pidFile}]]`)}, cwd: ${JSON.stringify(TMP)}, timeoutMs: 60000 });
+      const timer = setInterval(() => {
+        try { JSON.parse(readFileSync(${JSON.stringify(pidFile)}, 'utf8')); } catch { return; }
+        clearInterval(timer);
+        process.stdout.write('ready\\n', () => { throw new Error('bridge crashed'); });
+      }, 25);
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+      const { pid, grandchild } = await readPids(pidFile);
+      assert.ok(pid && grandchild);
+      assert.equal(await exited, 1, 'the stand-in bridge dies of the uncaught exception');
+      assert.ok(await waitFor(() => !alive(pid) && !alive(grandchild)), 'CLI and descendant must be gone');
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
+  test('BRIDGE_PORT=0 binds an ephemeral port and logs the bound port', async () => {
+    const server = spawn(process.execPath, [SERVER], {
+      env: { ...process.env, ...FAKE_ENV, BRIDGE_PORT: '0', BRIDGE_HOST: '127.0.0.1', BRIDGE_CAPS: '' },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    try {
+      let stdout = '';
+      server.stdout.on('data', (chunk) => (stdout += chunk));
+      const port = await waitFor(() => /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)?.[1]);
+      assert.ok(Number(port) > 0, `logged port ${port}`);
+      assert.notEqual(Number(port), 18780);
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+      assert.equal(res.status, 200);
+    } finally {
+      server.kill('SIGKILL');
+    }
+  });
+
+  test('an invalid BRIDGE_PORT stops the server at startup', async () => {
+    const child = spawn(process.execPath, [SERVER], {
+      env: { ...process.env, ...FAKE_ENV, BRIDGE_PORT: 'abc', BRIDGE_CAPS: '' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const [code] = await new Promise((resolve) => child.on('close', (...result) => resolve(result)));
+    assert.equal(code, 1);
+    assert.match(stderr, /Invalid BRIDGE_PORT "abc"/);
+  });
+
   test('timeout kills the whole process group, including a descendant that ignores SIGTERM', async () => {
     const app = await launch({ BRIDGE_TIMEOUT_MS: '400' });
     try {
@@ -701,11 +830,31 @@ describe('failure modes needing their own server', () => {
         for (const scenario of ['label-enterprise', 'label-consumer']) {
           assert.equal((await chat(app, '/v1/chat/completions', chatBody(model, `[[fake:${scenario}]]`))).status, 200, `${model} ${scenario}`);
         }
+        // activeMode is what counts: null (the label could not be read) or another mode
+        // is a mismatch even though "model" carries the requested name.
+        assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:active-null]]')), 503, 'gemini_model_mismatch');
+        assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:active-wrong]]')), 503, 'gemini_model_mismatch');
+        // An older gemini-web without activeMode: the "model" check still applies.
+        assert.equal((await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:legacy]]'))).status, 200, `${model} legacy`);
+        assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:legacy-wrong-model]]')), 503, 'gemini_model_mismatch');
       }
       // Other providers have no such check.
       assert.equal((await chat(app, '/v1/chat/completions', chatBody('claude-opus', '[[fake:wrong-model]]'))).status, 200);
     } finally {
       await app.close();
+    }
+    // The spec's case with an injected runner: model "carbon", activeMode null.
+    const nullActive = await launch({}, { run: okRun({ model: 'carbon', activeMode: null }) });
+    try {
+      assertError(await chat(nullActive, '/v1/chat/completions', chatBody('gemini-carbon')), 503, 'gemini_model_mismatch');
+    } finally {
+      await nullActive.close();
+    }
+    const goodActive = await launch({}, { run: okRun({ model: 'default', activeMode: 'Gemini 4 Carbon' }) });
+    try {
+      assert.equal((await goodActive.post('/v1/chat/completions', chatBody('gemini-carbon'))).status, 200);
+    } finally {
+      await goodActive.close();
     }
     const noModel = await launch({}, {
       run: async () => ({ code: 0, signal: null, stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null, stdout: JSON.stringify({ response: 'ok' }) }),
@@ -830,6 +979,21 @@ describe('units', () => {
     release('first');
     assert.deepEqual(await Promise.all([running, queued, refill]), ['first', 'second', 'refill']);
     assert.equal(ranAborted, false);
+  });
+
+  test('geminiReportedMode prefers activeMode, even when it is null', () => {
+    assert.equal(geminiReportedMode({ model: 'carbon', activeMode: 'Gemini 4 Neon' }), 'Gemini 4 Neon');
+    assert.equal(geminiReportedMode({ model: 'carbon', activeMode: null }), null);
+    assert.equal(geminiReportedMode({ model: 'carbon' }), 'carbon');
+    assert.equal(geminiReportedMode({}), undefined);
+  });
+
+  test('portEnv accepts 0 and rejects anything that is not a port', () => {
+    assert.equal(portEnv(undefined, 18780), 18780);
+    assert.equal(portEnv('', 18780), 18780);
+    assert.equal(portEnv('0', 18780), 0);
+    assert.equal(portEnv('8080', 18780), 8080);
+    for (const bad of ['abc', '-1', '65536', '80.5', ' 80']) assert.throws(() => portEnv(bad, 18780), /Invalid BRIDGE_PORT/);
   });
 
   test('geminiModeMatches', () => {

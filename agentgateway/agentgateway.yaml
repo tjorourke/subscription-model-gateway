@@ -8,11 +8,17 @@
 #   - setup/database         (config.database, SQLite for Analytics and Logs)
 #   - setup/ui/gateway-ui    (dedicated UI gateway, top-level ui.gateways)
 #   - llm/virtual-models     (virtualModels, failover, health/eviction)
+#   - llm/cost-controls/costs (config.modelCatalog, cost catalog overlays)
 #
 # Notes:
 #   - No licence key or API key belongs in this file. The licence key
 #     (ENTERPRISE_AGENTGATEWAY_LICENSE_KEY) and OPENROUTER_API_KEY come from the
 #     environment of the agentgateway process (see scripts/run-agentgateway.sh).
+#   - agentgateway.no-openrouter.yaml is this file without the OpenRouter models and
+#     failover targets. It is generated (node agentgateway/scripts/generate-no-openrouter.mjs)
+#     and used by run-agentgateway.sh when OPENROUTER_API_KEY is not set, so that no
+#     prompt is ever sent to OpenRouter with a placeholder key. Edit this file, then
+#     regenerate; a test checks that the two stay in sync.
 #   - The bridge needs no API key, so the custom-provider models set no params.apiKey.
 #   - The custom provider appends /chat/completions to params.baseUrl for the
 #     `completions` format.
@@ -20,8 +26,17 @@
 #     response (429 or 5xx) evicts the target for health.eviction.duration, and
 #     llm.policies.retry lets the same request be re-selected onto the next
 #     priority, so one request can cascade gemini -> claude -> codex -> openrouter.
-#   - retry.attempts is 7 so a single cold request can reach all 4 failover
-#     priorities even if an endpoint takes 2 attempts before it is evicted.
+#   - health.eviction.duration is 600s, the same as requestTimeout: a target that
+#     failed stays evicted for the rest of the request, however long the later
+#     attempts take (a bridge timeout alone takes about 120s), so retries never go
+#     back to a target that has already failed this request.
+#   - retry.attempts is 7, meaning 7 retries after the first attempt, so a single
+#     cold request can reach all 4 failover priorities even if an endpoint takes 2
+#     attempts before it is evicted.
+#   - config.modelCatalog adds costs-local-zero.json as an overlay on the built-in
+#     cost catalog (it has no "metadata", so it does not replace it). It sets the
+#     input and output rates of the local subscription models (provider "custom")
+#     to 0. OpenRouter models keep their built-in prices.
 #   - Timeouts (llm.policies.timeout, TimeoutPolicy in the config schema):
 #     backendRequestTimeout bounds one attempt and sits above the bridge's own
 #     120s CLI timeout; requestTimeout bounds the request across all retries.
@@ -36,6 +51,10 @@ config:
   # SQLite store for the UI's Analytics and Logs. The run script creates the directory.
   database:
     url: sqlite:///Users/tomorourke/.config/agentgateway/data.db
+  # Cost catalog sources merge in order, later ones win. This overlay prices the
+  # CLI-backed models at zero: they run on subscriptions, not per-token billing.
+  modelCatalog:
+    - file: /Users/tomorourke/code/cli-model-gateway/agentgateway/costs-local-zero.json
 
 gateways:
   cli:
@@ -79,7 +98,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     - name: gemini-neon
@@ -94,7 +113,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     - name: gemini-hydrogen
@@ -109,7 +128,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: Claude CLI -------------------------------------
@@ -125,7 +144,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     - name: claude-sonnet
@@ -140,7 +159,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     - name: claude-fable
@@ -155,7 +174,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: Codex CLI --------------------------------------
@@ -171,7 +190,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     # --- OpenRouter overflow (internal, last failover priority) ------------
@@ -184,7 +203,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     - name: or-medium
@@ -196,7 +215,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     - name: or-low
@@ -208,7 +227,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 30s
+          duration: 600s
           consecutiveFailures: 1
 
     # --- OpenRouter models requestable directly ----------------------------

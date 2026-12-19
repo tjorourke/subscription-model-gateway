@@ -33,6 +33,9 @@ const spawnTree = () => {
 };
 
 let reportedModel = null;
+// What goes into "activeMode": undefined means the same as "model".
+let activeMode;
+let legacy = false; // an older gemini-web without "activeMode"
 
 switch (scenario) {
   case 'stderr-429':
@@ -43,6 +46,20 @@ switch (scenario) {
     fail(1, 'Error: failed to launch browser');
     break;
   case 'wrong-model':
+    reportedModel = args.includes('carbon') ? 'Gemini 4 Hydrogen' : 'Gemini 4 Carbon';
+    break;
+  case 'active-null':
+    // The page label could not be read: "model" falls back to the requested name.
+    activeMode = null;
+    break;
+  case 'active-wrong':
+    activeMode = args.includes('carbon') ? 'Gemini 4 Hydrogen' : 'Gemini 4 Carbon';
+    break;
+  case 'legacy':
+    legacy = true;
+    break;
+  case 'legacy-wrong-model':
+    legacy = true;
     reportedModel = args.includes('carbon') ? 'Gemini 4 Hydrogen' : 'Gemini 4 Carbon';
     break;
   case 'label-enterprise':
@@ -120,7 +137,14 @@ const info = JSON.stringify({
 if (provider === 'gemini') {
   const model = reportedModel ?? args[args.indexOf('--model') + 1];
   process.stdout.write(
-    JSON.stringify({ prompt, model, response: info, durationMs: Date.now() - start, timestamp: new Date().toISOString() }),
+    JSON.stringify({
+      prompt,
+      model,
+      ...(legacy ? {} : { activeMode: activeMode === undefined ? model : activeMode }),
+      response: info,
+      durationMs: Date.now() - start,
+      timestamp: new Date().toISOString(),
+    }),
   );
 } else if (provider === 'claude') {
   process.stdout.write(

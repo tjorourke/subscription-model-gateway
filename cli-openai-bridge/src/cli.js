@@ -18,6 +18,17 @@ export const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 // Kill functions of the CLIs that are currently running, for shutdown.
 const active = new Set();
 
+/**
+ * Last resort, registered on process 'exit': SIGKILL the process group of every CLI
+ * that is still running. Synchronous, so it also works when the bridge exits through
+ * process.exit() or an uncaught exception. Each CLI leads its own group (detached),
+ * so nothing else would stop it.
+ */
+export function killActiveSync() {
+  for (const entry of active) entry.signal('SIGKILL');
+}
+process.on('exit', killActiveSync);
+
 /** Signal a whole process group, falling back to the single process. Never throws. */
 function signalGroup(child, sig) {
   if (!child.pid) return;
@@ -235,9 +246,12 @@ function failure(provider, result, detail = '') {
   return unavailable(`${name} CLI failed`, 'cli_error');
 }
 
-// gemini-web --json reports the mode that actually answered in "model": the picker
-// label (for example "Gemini 4 Carbon", or "Pro" on consumer accounts). It keeps the
-// current mode when the requested one cannot be selected, so the label is checked.
+// gemini-web --json reports the mode read from the page in "activeMode": the picker
+// label (for example "Gemini 4 Carbon", or "Pro" on consumer accounts), or null when
+// it could not be read. gemini-web keeps the current mode when the requested one
+// cannot be selected, so the label is checked. "model" falls back to the requested
+// name when the label is unknown, so it is only used for an older gemini-web that
+// does not report "activeMode" at all.
 const GEMINI_MODE_LABELS = {
   carbon: /\b(carbon|pro)\b/i,
   neon: /\b(neon|thinking)\b/i,
@@ -248,16 +262,26 @@ export function geminiModeMatches(cliModel, reported) {
   return typeof reported === 'string' && GEMINI_MODE_LABELS[cliModel]?.test(reported) === true;
 }
 
+/** The mode label to check in gemini-web's JSON: "activeMode" when present, even if null. */
+export function geminiReportedMode(json) {
+  return Object.hasOwn(json, 'activeMode') ? json.activeMode : json.model;
+}
+
+// gemini-web's own reply timeout in seconds. With its setup time it stays below the
+// bridge's 120 s BRIDGE_TIMEOUT_MS, so gemini-web reports a clean timeout (exit 4)
+// before the bridge has to kill it.
+export const GEMINI_WEB_TIMEOUT_SEC = 100;
+
 const PROVIDERS = {
   gemini: {
     binEnv: 'GEMINI_WEB_BIN',
     defaultBin: 'gemini-web',
-    args: (cliModel) => ['--model', cliModel, '--json'],
+    args: (cliModel) => ['--model', cliModel, '--json', '--timeout', String(GEMINI_WEB_TIMEOUT_SEC)],
     async parse(result, _outFile, cliModel) {
       if (result.code !== 0) throw failure('gemini', result);
       const json = parseJson(result.stdout);
       if (!json || typeof json.response !== 'string') throw failure('gemini', result);
-      if (!geminiModeMatches(cliModel, json.model)) {
+      if (!geminiModeMatches(cliModel, geminiReportedMode(json))) {
         throw unavailable('gemini-web answered with a different model from the one requested', 'gemini_model_mismatch');
       }
       return { text: json.response, usage: mapUsage(json.usage) };
@@ -266,8 +290,12 @@ const PROVIDERS = {
   claude: {
     binEnv: 'CLAUDE_BIN',
     defaultBin: 'claude',
-    // --tools "" and --no-session-persistence are both confirmed in `claude --help`.
-    args: (cliModel) => ['-p', '--model', cliModel, '--output-format', 'json', '--tools', '', '--no-session-persistence'],
+    // --tools "", --no-session-persistence and --strict-mcp-config are all confirmed in
+    // `claude --help`. --strict-mcp-config without --mcp-config means that no MCP server
+    // from the user's or a project's settings is loaded.
+    args: (cliModel) => [
+      '-p', '--model', cliModel, '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
+    ],
     async parse(result) {
       let json = parseJson(result.stdout);
       if (Array.isArray(json)) json = json.findLast((item) => item && item.type === 'result');
@@ -280,8 +308,11 @@ const PROVIDERS = {
   codex: {
     binEnv: 'CODEX_BIN',
     defaultBin: 'codex',
+    // --ignore-user-config is confirmed in `codex exec --help` (codex-cli 0.174.0): "Do not
+    // load $CODEX_HOME/config.toml; auth still uses CODEX_HOME". So MCP servers and other
+    // settings from the user's config are not loaded, and the ChatGPT login still works.
     args: (cliModel, outFile) => [
-      'exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-m', cliModel, '-o', outFile, '-',
+      'exec', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '-s', 'read-only', '-m', cliModel, '-o', outFile, '-',
     ],
     async parse(result, outFile) {
       if (result.code !== 0) throw failure('codex', result);

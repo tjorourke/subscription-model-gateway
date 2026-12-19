@@ -48,13 +48,18 @@ Clients request an alias, not a concrete model:
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
 | `grok` | OpenRouter `x-ai/grok-4.7` (direct) |
 
-`high`, `medium` and `low` are virtual models with failover. One 429 or 5xx evicts a target for 30 seconds, and the retry policy (7 attempts) moves the same request to the next target, so a single request can cascade through all four.
+`high`, `medium` and `low` are virtual models with failover. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (7 retries after the first attempt) moves the request to the next target, so a single request can cascade through all four.
+
+Without an `OPENROUTER_API_KEY` the gateway runs `agentgateway/agentgateway.no-openrouter.yaml`, which is generated from `agentgateway.yaml` without the OpenRouter models and targets: the tiers then end at `codex-astra`, `image` and `grok` do not exist, and nothing is ever sent to OpenRouter. After editing `agentgateway.yaml`, regenerate it with `node agentgateway/scripts/generate-no-openrouter.mjs` (a test fails when the two are out of sync).
+
+Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the seven CLI-backed models (provider `custom`) to 0, because they run on subscriptions. OpenRouter models keep their built-in prices.
 
 Timeouts form a hierarchy, so that a hung CLI fails over instead of using up the whole request:
 
 | Setting | Value | Bounds |
 | --- | --- | --- |
-| `BRIDGE_TIMEOUT_MS` (bridge) | 120 seconds | one CLI run, after which the bridge stops it and answers 503 |
+| `--timeout` passed to `gemini-web` | 100 seconds | waiting for the Gemini reply, so `gemini-web` reports its own timeout before the bridge has to stop it |
+| `BRIDGE_TIMEOUT_MS` (bridge) | 120 seconds | one request in the bridge, including time spent in its queue, after which the bridge stops the CLI and answers 503 |
 | `llm.policies.timeout.backendRequestTimeout` | 150 seconds | one attempt against one target |
 | `llm.policies.timeout.requestTimeout` | 600 seconds | the whole request, across all retries |
 
@@ -101,7 +106,7 @@ ENV
 
 `run-agentgateway.sh` reads this file as data and never executes it. Only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` and `OPENROUTER_API_KEY` are used; the value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
 
-`ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` is required. `OPENROUTER_API_KEY` is optional: without it a placeholder is used, the OpenRouter targets fail and the CLI-backed models work as normal. Never put either key in `agentgateway.yaml` or commit them. The `.gitignore` excludes env files, keys and databases.
+`ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` is required. `OPENROUTER_API_KEY` is optional: without it `run-agentgateway.sh` starts the gateway with `agentgateway.no-openrouter.yaml` (unless `AGENTGATEWAY_CONFIG` is set), exports no placeholder key, and the CLI-backed models work as normal. Never put either key in `agentgateway.yaml` or commit them. The `.gitignore` excludes env files, keys and databases.
 
 ## launchd
 
@@ -135,4 +140,8 @@ Note: neither the proxy nor the UI has any authentication of its own. Once serve
 (cd gemini-web && npm ci && npm test)
 ```
 
-Neither test suite calls the real CLIs or a real browser session.
+Neither test suite calls the real CLIs or a real browser session, and neither needs port 18780 to be free.
+
+## Smoke test
+
+`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`), the tiers `high`, `medium` and `low` through the gateway, streaming on `low`, the UI and the model list. It uses the Tailscale URLs on ports 8448 and 8449 and falls back to `127.0.0.1:18790` and `127.0.0.1:18791` when they cannot be reached. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.

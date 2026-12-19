@@ -61,13 +61,17 @@ if [ -e "$env_file" ] || [ -L "$env_file" ]; then
   load_env_file
 fi
 
-# agentgateway.yaml references $OPENROUTER_API_KEY, so give it a placeholder
-# until a real key is configured. The bridge models work without it.
+# Without an OpenRouter key, use the generated config that has no OpenRouter models or
+# failover targets, so no prompt can leave the machine with a made-up key. No
+# placeholder key is exported. With a key, agentgateway.yaml is used.
 if [ -z "${OPENROUTER_API_KEY:-}" ]; then
-  export OPENROUTER_API_KEY="placeholder-not-configured"
+  unset OPENROUTER_API_KEY
+  default_config="$config_dir/agentgateway.no-openrouter.yaml"
+else
+  default_config="$config_dir/agentgateway.yaml"
 fi
 
 # config.database points at a SQLite file in this directory, so make sure it exists.
 mkdir -p "$HOME/.config/agentgateway"
 
-exec "${AGENTGATEWAY_BIN:-$HOME/.agentgateway/bin/agentgateway}" -f "${AGENTGATEWAY_CONFIG:-$config_dir/agentgateway.yaml}"
+exec "${AGENTGATEWAY_BIN:-$HOME/.agentgateway/bin/agentgateway}" -f "${AGENTGATEWAY_CONFIG:-$default_config}"

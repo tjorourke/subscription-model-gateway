@@ -21,6 +21,19 @@ function intEnv(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/** Like intEnv, but zero is a valid value. */
+function nonNegativeIntEnv(value, fallback) {
+  const parsed = /^\s*\d+\s*$/.test(value ?? '') ? Number.parseInt(value, 10) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/** BRIDGE_PORT: unset or empty gives the fallback, 0 asks for an ephemeral port. Throws on anything else that is not a port. */
+export function portEnv(value, fallback) {
+  if (value === undefined || value === '') return fallback;
+  if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error(`Invalid BRIDGE_PORT "${value}"`);
+  return Number(value);
+}
+
 export function isLoopback(host) {
   return host === 'localhost' || host === '::1' || host === '[::1]' || /^127(\.\d{1,3}){3}$/.test(host);
 }
@@ -63,7 +76,8 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     stateFile: env.BRIDGE_CAPS_STATE || path.join(env.HOME || homedir(), '.cli-openai-bridge', 'caps.json'),
   });
   // Each limiter has its own waiting queue of at most BRIDGE_MAX_QUEUE requests.
-  const maxQueue = intEnv(env.BRIDGE_MAX_QUEUE, 32);
+  // 0 means no waiting at all: a request that cannot start at once gets 503 bridge_busy.
+  const maxQueue = nonNegativeIntEnv(env.BRIDGE_MAX_QUEUE, 32);
   const limiters = {
     gemini: new Limiter(1, maxQueue), // one browser profile: strictly one at a time
     shared: new Limiter(intEnv(env.BRIDGE_MAX_CONCURRENT, 4), maxQueue),
@@ -107,12 +121,18 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
       if (!res.writableEnded) abort.abort();
     });
     const limiter = MODELS[model].provider === 'gemini' ? limiters.gemini : limiters.shared;
+    // The deadline started when the request arrived, so time spent in the queue counts.
+    const deadline = ctx.arrived + timeoutMs;
     let result;
     try {
       result = await limiter.run(() => {
         // Out of the queue: a request that was dropped while waiting never gets here.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw unavailable('The request waited in the bridge queue for too long, try again later', 'bridge_busy');
+        }
         if (!caps.tryAcquire(model)) throw capExceeded(model);
-        return complete({ model, prompt, env, timeoutMs, signal: abort.signal, run });
+        return complete({ model, prompt, env, timeoutMs: remaining, signal: abort.signal, run });
       }, abort.signal);
     } catch (error) {
       if (error instanceof QueueFullError) {
@@ -182,7 +202,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
 
   async function handler(req, res) {
     const started = Date.now();
-    const ctx = { path: '/', model: '-' };
+    const ctx = { path: '/', model: '-', arrived: started };
     try {
       ctx.path = new URL(req.url, 'http://localhost').pathname;
     } catch {
@@ -204,18 +224,25 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     );
   }
 
-  return { handler, server: http.createServer(handler) };
+  const server = http.createServer(handler);
+  // agentgateway keeps connections to the bridge pooled. Node's default keep-alive
+  // timeout of 5 s could close one just as it is reused, which the gateway would see
+  // as a failed attempt. headersTimeout has to stay above keepAliveTimeout.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return { handler, server };
 }
 
 export function start(env = process.env) {
   const host = env.BRIDGE_HOST || '127.0.0.1';
-  const port = intEnv(env.BRIDGE_PORT, 18780);
+  const port = portEnv(env.BRIDGE_PORT, 18780);
   if (!isLoopback(host) && env.BRIDGE_ALLOW_NONLOOPBACK !== '1') {
     throw new Error(`Refusing to bind non-loopback host "${host}". Set BRIDGE_ALLOW_NONLOOPBACK=1 to allow it.`);
   }
   const { server } = createApp({ env });
   server.listen(port, host, () => {
-    console.log(`cli-openai-bridge listening on http://${host}:${port}`);
+    // The bound port, which differs from the requested one for BRIDGE_PORT=0.
+    console.log(`cli-openai-bridge listening on http://${host}:${server.address().port}`);
   });
   return server;
 }

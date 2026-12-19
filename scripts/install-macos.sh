@@ -29,6 +29,8 @@ node_major="$("$node_bin" -p 'process.versions.node.split(".")[0]')"
 for file in \
   "$root/cli-openai-bridge/src/server.js" \
   "$root/agentgateway/agentgateway.yaml" \
+  "$root/agentgateway/agentgateway.no-openrouter.yaml" \
+  "$root/agentgateway/costs-local-zero.json" \
   "$root/gemini-web/bin/gemini-web.js"; do
   [ -f "$file" ] || die "missing $file"
 done
