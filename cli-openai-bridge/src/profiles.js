@@ -198,17 +198,24 @@ export class Profiles {
   /** Re-read the profiles file if it changed (or appeared, or disappeared). */
   refresh() {
     let stat = null;
+    let statError = null;
     try {
       stat = statSync(this.file);
-    } catch {
-      // missing
+    } catch (error) {
+      // Only "no such file" means there is no file. Anything else (EACCES, ELOOP, EIO, ...)
+      // leaves the file's contents unknown, so it is treated as an invalid file (fail closed)
+      // rather than as the ungated implicit primary.
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') statError = error?.code ?? 'unknown error';
     }
-    const stamp = stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : 'missing';
+    const stamp = stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : statError ? `error:${statError}` : 'missing';
     if (stamp === this.stamp) return;
     this.stamp = stamp;
     let list;
     let invalid = null;
-    if (!stat) {
+    if (statError) {
+      invalid = `cannot be checked (${statError})`;
+      list = [];
+    } else if (!stat) {
       list = [{
         name: 'primary', configDir: this.defaultConfigDir, gated: false, maxUsagePct: null,
         blockOverage: false, pollIntervalSec: DEFAULT_POLL_INTERVAL_SEC, implicit: true,
@@ -358,19 +365,31 @@ export class Profiles {
     return { open: true, code: null, reason: null };
   }
 
-  /** Throw 503 unless the profile is open. Synchronous: never polls. */
+  /**
+   * Throw 503 unless the profile is open; otherwise return its current definition, which
+   * is what the CLI has to run with. Synchronous: never polls. The file is re-checked
+   * first, because a request may have waited (first poll, queue) since it was resolved:
+   * an invalid file, a profile that is gone, or a profile now defined differently are
+   * judged as they are now, never by the definition the request started with.
+   */
   check(profile) {
+    this.refresh();
+    if (this.invalid) {
+      throw unavailable('The Claude profiles file is invalid; see the bridge log', 'claude_profiles_invalid');
+    }
     const state = this.states.get(profile.name);
-    if (!state || !profile.gated) return;
+    if (!state) throw unavailable(`Claude profile "${profile.name}" is not configured`, 'claude_profile_not_configured');
+    const current = state.profile;
     const verdict = this.evaluate(state);
-    if (!verdict.open) throw unavailable(`Claude profile "${profile.name}" is closed: ${verdict.reason}`, verdict.code);
+    if (!verdict.open) throw unavailable(`Claude profile "${current.name}" is closed: ${verdict.reason}`, verdict.code);
+    return current;
   }
 
   /** Like check, but first waits for a poll when the profile has never been polled. */
   async admit(profile) {
     const state = this.states.get(profile.name);
-    if (state && profile.gated && !state.lastPoll) await this.startPoll(state);
-    this.check(profile);
+    if (state && state.profile.gated && !state.lastPoll) await this.startPoll(state);
+    return this.check(profile);
   }
 
   /** A rate_limit_event from a live request of this profile. */

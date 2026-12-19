@@ -121,25 +121,29 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     // Every Claude model runs under a profile: the named one, or the first for /claude/v1
     // and /v1. The gate is checked here (waiting for a first usage reading if there is
     // none yet) and again just before the CLI starts.
-    let profile = null;
-    let cliOptions = {};
-    if (MODELS[model].provider === 'claude') {
-      profile = profiles.resolve(profileName);
-      await profiles.admit(profile);
-      cliOptions = {
-        childEnv: profiles.childEnv(profile),
-        // Gated profiles use stream-json so that rate_limit_event lines can be seen.
-        claude: profile.gated ? { stream: true, onRateLimit: (info) => profiles.onRateLimit(profile, info) } : {},
-      };
-    }
-
-    // Early answer only: the cap slot itself is taken just before the CLI is dispatched.
-    if (!caps.available(model)) throw capExceeded(model);
-
+    // Registered before any wait (the first usage poll, the queue), so a client that
+    // disconnects during one never gets a CLI run.
     const abort = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abort.abort();
     });
+    const clientClosed = () => new HttpError(503, 'Client disconnected before the request ran', 'server_error', 'client_closed');
+
+    let profile = null;
+    if (MODELS[model].provider === 'claude') {
+      profile = profiles.resolve(profileName);
+      await profiles.admit(profile);
+      if (abort.signal.aborted) throw clientClosed();
+    }
+    // CLI options of the profile as it is defined when the run starts.
+    const cliOptionsFor = (current) => ({
+      childEnv: profiles.childEnv(current),
+      // Gated profiles use stream-json so that rate_limit_event lines can be seen.
+      claude: current.gated ? { stream: true, onRateLimit: (info) => profiles.onRateLimit(current, info) } : {},
+    });
+
+    // Early answer only: the cap slot itself is taken just before the CLI is dispatched.
+    if (!caps.available(model)) throw capExceeded(model);
     const limiter = limiters[MODELS[model].provider] ?? limiters.shared;
     // The deadline started when the request arrived, so time spent in the queue counts.
     const deadline = ctx.arrived + timeoutMs;
@@ -151,7 +155,9 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
         if (remaining <= 0) {
           throw unavailable('The request waited in the bridge queue for too long, try again later', 'bridge_busy');
         }
-        if (profile) profiles.check(profile);
+        if (abort.signal.aborted) throw clientClosed();
+        // The gate again, against the profile's current definition, which the run then uses.
+        const cliOptions = profile ? cliOptionsFor(profiles.check(profile)) : {};
         if (!caps.tryAcquire(model)) throw capExceeded(model);
         return complete({ model, prompt, env, timeoutMs: remaining, signal: abort.signal, run, ...cliOptions });
       }, abort.signal);
@@ -159,9 +165,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
       if (error instanceof QueueFullError) {
         throw unavailable('The bridge queue is full, try again later', 'bridge_busy');
       }
-      if (abort.signal.aborted && !(error instanceof HttpError)) {
-        throw new HttpError(503, 'Client disconnected before the request ran', 'server_error', 'client_closed');
-      }
+      if (abort.signal.aborted && !(error instanceof HttpError)) throw clientClosed();
       throw error;
     }
 

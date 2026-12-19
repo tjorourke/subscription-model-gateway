@@ -1,12 +1,13 @@
 // Claude profiles and the zero-token usage gate. The claude binary is the fake in
 // fixtures/fake-cli.js; JSON files in each profile's config directory steer it.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { USAGE_ARGS, expandHome, parseProfiles, parseUsage } from '../src/profiles.js';
+import { complete } from '../src/cli.js';
+import { Profiles, USAGE_ARGS, expandHome, parseProfiles, parseUsage } from '../src/profiles.js';
 import { createApp } from '../src/server.js';
 
 const FAKE = fileURLToPath(new URL('../fixtures/fake-cli.js', import.meta.url));
@@ -39,7 +40,7 @@ function profilesFile(content) {
   return file;
 }
 
-async function launch({ file, env = {}, now } = {}) {
+async function launch({ file, env = {}, now, run, poll } = {}) {
   const logs = [];
   const app = createApp({
     env: {
@@ -51,13 +52,16 @@ async function launch({ file, env = {}, now } = {}) {
     },
     log: (line) => logs.push(line),
     ...(now ? { now } : {}),
+    ...(run ? { run } : {}),
+    ...(poll ? { poll } : {}),
   });
   const { server } = app;
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const request = async (method, url, body) => {
+  const request = async (method, url, body, signal) => {
     const res = await fetch(base + url, {
       method,
+      signal,
       headers: body ? { 'Content-Type': 'application/json' } : {},
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -70,8 +74,8 @@ async function launch({ file, env = {}, now } = {}) {
     logs,
     close: () => new Promise((resolve) => server.close(resolve)),
     get: (url) => request('GET', url),
-    chat: (url, content = 'Hello', model) =>
-      request('POST', url, { ...(model ? { model } : {}), messages: [{ role: 'user', content }] }),
+    chat: (url, content = 'Hello', model, signal) =>
+      request('POST', url, { ...(model ? { model } : {}), messages: [{ role: 'user', content }] }, signal),
     status: async () => (await request('GET', '/claude/profiles/status')).json.profiles,
   };
 }
@@ -452,6 +456,194 @@ describe('usage gate', () => {
       writeFileSync(path.join(dir, 'fake-usage.json'), JSON.stringify({ five: 10, seven: 10 }));
       await bridge.app.profiles.startPoll(state);
       assert.equal((await bridge.chat('/claude/flaky/v1/chat/completions')).status, 200);
+    } finally {
+      await bridge.close();
+    }
+  });
+});
+
+// Fail-closed follow-ups: filesystem errors, profiles changing while a request waits,
+// overage seen by a run that then failed, and clients that leave during the first poll.
+describe('fail closed while waiting and on errors', () => {
+  const quietProfiles = (file, poll = async () => ({ ok: true, reading: { fiveHourPct: 10, sevenDayPct: 10, extraUsageEnabled: false } })) => {
+    const logs = [];
+    const profiles = new Profiles({ env: { CLAUDE_PROFILES_FILE: file, HOME }, log: (line) => logs.push(line), poll });
+    profiles.stop();
+    return { profiles, logs };
+  };
+  const throwsCode = (fn, code) => assert.throws(fn, (error) => error.status === 503 && error.code === code);
+  const okRun = (calls) => async (opts) => {
+    calls.push(opts);
+    return { code: 0, signal: null, stdout: JSON.stringify({ type: 'result', is_error: false, result: '{}', usage: {} }), stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null };
+  };
+  const waitFor = async (predicate, what) => {
+    for (let i = 0; i < 200; i += 1) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`timed out waiting for ${what}`);
+  };
+
+  test('a profiles file that cannot be stat-ed (EACCES) is invalid, not missing; ENOTDIR still means missing', (t) => {
+    if (process.getuid?.() === 0) {
+      t.skip('root ignores directory permissions');
+      return;
+    }
+    const dir = scratch('locked');
+    const file = path.join(dir, 'claude-profiles.json');
+    writeFileSync(file, JSON.stringify({ profiles: [{ name: 'a', configDir: '/x', maxUsagePct: 50 }] }));
+    chmodSync(dir, 0o000);
+    try {
+      const { profiles, logs } = quietProfiles(file);
+      throwsCode(() => profiles.resolve(undefined), 'claude_profiles_invalid');
+      throwsCode(() => profiles.resolve('primary'), 'claude_profiles_invalid');
+      assert.equal(profiles.status(), null);
+      assert.ok(logs.some((line) => /cannot be checked \(EACCES\)/.test(line)));
+      // Readable again: the file is loaded.
+      chmodSync(dir, 0o755);
+      assert.equal(profiles.resolve(undefined).name, 'a');
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+
+    const notDir = path.join(profilesFile({ profiles: [] }), 'claude-profiles.json');
+    const { profiles } = quietProfiles(notDir);
+    const primary = profiles.resolve(undefined);
+    assert.equal(primary.implicit, true, 'a path through a regular file is simply absent');
+  });
+
+  test('check() judges the profile as the file defines it now, never by the definition the request started with', () => {
+    const first = configDir();
+    const moved = configDir();
+    const file = profilesFile({ profiles: [{ name: 'a', configDir: first }, { name: 'b', configDir: first }] });
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    const { profiles } = quietProfiles(file, () => pending);
+    const a = profiles.resolve('a');
+    assert.equal(profiles.check(a).configDir, first);
+
+    // Same name, different directory: the run must use the new one.
+    writeFileSync(file, JSON.stringify({ profiles: [{ name: 'a', configDir: moved }, { name: 'b', configDir: first }] }));
+    assert.equal(profiles.check(a).configDir, moved);
+
+    // Now gated, with no reading yet: closed, although the request was admitted ungated.
+    writeFileSync(file, JSON.stringify({ profiles: [{ name: 'a', configDir: moved, maxUsagePct: 80 }, { name: 'b', configDir: first }] }));
+    throwsCode(() => profiles.check(a), 'claude_usage_unavailable');
+
+    // Removed.
+    writeFileSync(file, JSON.stringify({ profiles: [{ name: 'b', configDir: first }] }));
+    throwsCode(() => profiles.check(a), 'claude_profile_not_configured');
+
+    // The file broke.
+    writeFileSync(file, '{"profiles": [ broken');
+    throwsCode(() => profiles.check(a), 'claude_profiles_invalid');
+    release({ ok: false, error: 'timeout' });
+  });
+
+  test('a queued request whose profile became gated and closed is never run', async () => {
+    const dir = configDir();
+    const file = profilesFile({ profiles: [{ name: 'p', configDir: dir }] });
+    const calls = [];
+    let releaseFirst;
+    const held = new Promise((resolve) => { releaseFirst = resolve; });
+    const ok = okRun(calls);
+    const run = async (opts) => {
+      if (calls.length === 0) {
+        const result = ok(opts);
+        await held;
+        return result;
+      }
+      return ok(opts);
+    };
+    const poll = async () => ({ ok: true, reading: { fiveHourPct: 99, sevenDayPct: 10, extraUsageEnabled: false } });
+    const bridge = await launch({ file, run, poll, env: { BRIDGE_MAX_CONCURRENT: '1' } });
+    try {
+      const first = bridge.chat('/claude/p/v1/chat/completions');
+      await waitFor(() => calls.length === 1, 'the first run');
+      const second = bridge.chat('/claude/p/v1/chat/completions');
+      // Let the second request be admitted (ungated: at once) and queue behind the first.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      writeFileSync(file, JSON.stringify({ profiles: [{ name: 'p', configDir: dir, maxUsagePct: 85 }] }));
+      // Make the gate decision deterministic: a reading over the cap is in place.
+      bridge.app.profiles.refresh();
+      await bridge.app.profiles.startPoll(bridge.app.profiles.states.get('p'));
+      releaseFirst();
+      assert.equal((await first).status, 200);
+      assertError(await second, 503, 'claude_profile_gated');
+      assert.equal(calls.length, 1, 'the queued request never reached the CLI');
+
+      // Removed while queued: 503 claude_profile_not_configured.
+      writeFileSync(file, JSON.stringify({ profiles: [{ name: 'q', configDir: dir }] }));
+      assertError(await bridge.chat('/claude/p/v1/chat/completions'), 503, 'claude_profile_not_configured');
+      assert.equal(calls.length, 1);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test('overage reported by a gated run that then timed out, was stopped or overflowed still trips the gate', async () => {
+    const overage = { status: 'allowed', rateLimitType: 'five_hour', isUsingOverage: true };
+    const stdout = [
+      { type: 'system', subtype: 'init' },
+      { type: 'rate_limit_event', rate_limit_info: overage },
+      { type: 'assistant', message: { content: [] } },
+    ].map((line) => JSON.stringify(line)).join('\n') + '\n{"type":"assis';
+    const failed = (flag) => async () => ({
+      code: null, signal: 'SIGTERM', stdout, stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null, [flag]: true,
+    });
+    for (const [flag, code] of [['timedOut', 'cli_timeout'], ['aborted', 'client_closed'], ['overflow', 'cli_output_too_large']]) {
+      const seen = [];
+      await assert.rejects(
+        complete({ model: 'claude-sonnet', prompt: 'x', env: {}, timeoutMs: 1000, run: failed(flag), claude: { stream: true, onRateLimit: (info) => seen.push(info) } }),
+        (error) => error.code === code,
+      );
+      assert.deepEqual(seen, [overage], flag);
+    }
+    // Ungated (json) runs and other providers are unchanged: nothing is reported.
+    const seen = [];
+    await assert.rejects(complete({ model: 'claude-sonnet', prompt: 'x', env: {}, timeoutMs: 1000, run: failed('timedOut'), claude: { onRateLimit: (info) => seen.push(info) } }));
+    await assert.rejects(complete({ model: 'gemini-carbon', prompt: 'x', env: {}, timeoutMs: 1000, run: failed('timedOut'), claude: { stream: true, onRateLimit: (info) => seen.push(info) } }));
+    assert.deepEqual(seen, []);
+
+    // Through the bridge: the timed-out request fails, and the profile is closed afterwards.
+    const file = profilesFile({ profiles: [{ name: 'g', configDir: configDir(), maxUsagePct: 85 }] });
+    const poll = async () => ({ ok: true, reading: { fiveHourPct: 10, sevenDayPct: 10, extraUsageEnabled: false } });
+    const bridge = await launch({ file, poll, run: failed('timedOut') });
+    try {
+      assertError(await bridge.chat('/claude/g/v1/chat/completions'), 503, 'cli_timeout');
+      const blocked = await bridge.chat('/claude/g/v1/chat/completions');
+      assertError(blocked, 503, 'claude_profile_gated');
+      assert.match(blocked.json.error.message, /overage/);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test('a client that disconnects during the first usage poll never gets a CLI run', async () => {
+    const file = profilesFile({ profiles: [{ name: 'slow', configDir: configDir(), maxUsagePct: 85 }] });
+    let finishPoll;
+    let polls = 0;
+    const poll = () => {
+      polls += 1;
+      return new Promise((resolve) => { finishPoll = resolve; });
+    };
+    const calls = [];
+    const bridge = await launch({ file, poll, run: okRun(calls) });
+    try {
+      await waitFor(() => polls === 1, 'the start-up poll');
+      const client = new AbortController();
+      const request = bridge.chat('/claude/slow/v1/chat/completions', 'Hello', undefined, client.signal).catch((error) => error);
+      // The request is waiting for the first reading; the client goes away.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      client.abort();
+      assert.equal((await request).name, 'AbortError');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      finishPoll({ ok: true, reading: { fiveHourPct: 10, sevenDayPct: 10, extraUsageEnabled: false } });
+      await waitFor(() => bridge.logs.some((line) => / POST \/claude\/slow\/v1\/chat\/completions .*status=503/.test(line)), 'the request log line');
+      assert.equal(calls.length, 0, 'no CLI run for a client that already left');
+      // The profile itself is open: a client that stays gets its answer.
+      assert.equal((await bridge.chat('/claude/slow/v1/chat/completions')).status, 200);
+      assert.equal(calls.length, 1);
     } finally {
       await bridge.close();
     }

@@ -360,17 +360,11 @@ const PROVIDERS = {
       ...(stream ? ['--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
       '--tools', '', '--no-session-persistence', '--strict-mcp-config',
     ],
-    async parse(result, _outFile, _cliModel, { stream = false, onRateLimit } = {}) {
+    async parse(result, _outFile, _cliModel, { stream = false } = {}) {
       let json;
       if (stream) {
-        const events = parseNdjson(result.stdout);
-        // Rate limit events count even when the run failed.
-        for (const event of events) {
-          if (event.type === 'rate_limit_event' && event.rate_limit_info && typeof event.rate_limit_info === 'object') {
-            onRateLimit?.(event.rate_limit_info);
-          }
-        }
-        json = events.findLast((event) => event.type === 'result');
+        // rate_limit_event lines were already passed to onRateLimit by complete().
+        json = parseNdjson(result.stdout).findLast((event) => event.type === 'result');
       } else {
         json = parseJson(result.stdout);
         if (Array.isArray(json)) json = json.findLast((item) => item && item.type === 'result');
@@ -404,6 +398,16 @@ const PROVIDERS = {
   },
 };
 
+/** Pass every rate_limit_event of a claude stream-json output to `onRateLimit`. */
+export function reportRateLimits(stdout, onRateLimit) {
+  if (!onRateLimit) return;
+  for (const event of parseNdjson(stdout)) {
+    if (event.type === 'rate_limit_event' && event.rate_limit_info && typeof event.rate_limit_info === 'object') {
+      onRateLimit(event.rate_limit_info);
+    }
+  }
+}
+
 /**
  * Run `prompt` through the CLI for `model`. Returns { text, usage } or throws HttpError.
  * `run` is the injectable low-level runner (defaults to a real spawn).
@@ -426,6 +430,9 @@ export async function complete({ model, prompt, env, timeoutMs, signal, run = ru
       bin, args: spec.args(cliModel, outFile, options), input: prompt, cwd, timeoutMs, signal, provider,
       ...(childEnv ? { env: childEnv } : {}),
     });
+    // Rate limit events count whatever happened to the run: a gated run that reported
+    // overage use and then timed out, was stopped or overflowed must still trip the gate.
+    if (provider === 'claude' && options.stream) reportRateLimits(result.stdout, options.onRateLimit);
     if (result.spawnError || result.timedOut || result.aborted || result.overflow) throw failure(provider, result);
     return await spec.parse(result, outFile, cliModel, options);
   } finally {
