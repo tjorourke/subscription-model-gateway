@@ -2,6 +2,9 @@
 // Generates agentgateway/agentgateway.no-openrouter.yaml from agentgateway.yaml: the same
 // configuration without the OpenRouter models and without the failover targets that
 // point at them. run-agentgateway.sh uses the result when OPENROUTER_API_KEY is not set.
+// The grok-web models are local (cli-openai-bridge), so they stay: each tier then ends
+// codex-astra -> grok-web-expert, and the "grok" alias keeps grok-web-expert as its only
+// target. The remaining targets keep their priority numbers; only their order matters.
 //
 //   node agentgateway/scripts/generate-no-openrouter.mjs           write the file
 //   node agentgateway/scripts/generate-no-openrouter.mjs --check   exit 1 if it is out of date
@@ -19,8 +22,9 @@ const TARGET = fileURLToPath(new URL('../agentgateway.no-openrouter.yaml', impor
 const NOTICE = [
   '# GENERATED FILE, DO NOT EDIT. Source: agentgateway.yaml, generator:',
   '# agentgateway/scripts/generate-no-openrouter.mjs. This variant has no OpenRouter',
-  '# models (or-high, or-medium, or-low, image, grok) and no OpenRouter failover targets,',
-  '# so nothing is ever sent to OpenRouter. run-agentgateway.sh uses it when',
+  '# models (or-high, or-medium, or-low, or-grok, image) and no OpenRouter failover targets,',
+  '# so nothing is ever sent to OpenRouter: the tiers end codex-astra -> grok-web-expert and',
+  '# the grok alias routes to grok-web-expert only. run-agentgateway.sh uses it when',
   '# OPENROUTER_API_KEY is not set. Remarks about OpenRouter in the comments below',
   '# describe agentgateway.yaml and do not apply here.',
 ];
@@ -60,6 +64,16 @@ export function generate(source) {
   // Every virtual model must keep at least one target.
   const text = out.join('\n');
   if (/targets:\s*\n(?!\s+-\s+model:)/.test(text)) throw new Error('a virtual model would be left without targets');
+  // grok-web must survive: last target of every tier, and the only target of "grok".
+  const targetsOf = (name) => {
+    const body = new RegExp(`^ {4}- name: ${name}\\n {6}routing:\\n {8}failover:\\n {10}targets:\\n((?: {12,}\\S.*\\n?)+)`, 'm').exec(text)?.[1];
+    if (!body) throw new Error(`virtual model "${name}" was not found`);
+    return [...body.matchAll(/- model: (\S+)/g)].map((match) => match[1]);
+  };
+  for (const tier of ['high', 'medium', 'low']) {
+    if (targetsOf(tier).at(-1) !== 'grok-web-expert') throw new Error(`tier "${tier}" must end with grok-web-expert`);
+  }
+  if (targetsOf('grok').join() !== 'grok-web-expert') throw new Error('the grok alias must route to grok-web-expert only');
 
   // The schema line stays first, then the notice.
   const [first, ...rest] = text.split('\n');

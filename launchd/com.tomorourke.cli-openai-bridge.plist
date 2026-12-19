@@ -23,6 +23,8 @@
 		<string>18780</string>
 		<key>GEMINI_WEB_BIN</key>
 		<string>/Users/tomorourke/code/cli-model-gateway/gemini-web/gemini-web.sh</string>
+		<key>GROK_WEB_BIN</key>
+		<string>/Users/tomorourke/code/cli-model-gateway/grok-web/grok-web.sh</string>
 		<key>BRIDGE_CAPS</key>
 		<string>gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h</string>
 	</dict>

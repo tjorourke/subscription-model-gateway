@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Caps, parseCaps } from '../src/caps.js';
-import { geminiModeMatches, geminiReportedMode, runCli } from '../src/cli.js';
+import { geminiModeMatches, geminiReportedMode, grokModelMatches, runCli } from '../src/cli.js';
 import { Limiter, QueueFullError } from '../src/limiter.js';
 import { resolveModel } from '../src/models.js';
 import { buildPrompt } from '../src/prompt.js';
@@ -14,13 +14,14 @@ import { createApp, isLoopback, portEnv, start } from '../src/server.js';
 
 // Every CLI binary points at the fake, so no real CLI is ever called.
 const FAKE = fileURLToPath(new URL('../fixtures/fake-cli.js', import.meta.url));
+const FAKE_GROK = fileURLToPath(new URL('../fixtures/fake-grok-web.js', import.meta.url));
 const SERVER = fileURLToPath(new URL('../src/server.js', import.meta.url));
 const CLI_MODULE = new URL('../src/cli.js', import.meta.url).href;
 // Scratch directory for state files and PID files; nothing is written to the home directory.
 const TMP = mkdtempSync(path.join(tmpdir(), 'cli-openai-bridge-test-'));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 const FAKE_ENV = {
-  GEMINI_WEB_BIN: FAKE, CLAUDE_BIN: FAKE, CODEX_BIN: FAKE,
+  GEMINI_WEB_BIN: FAKE, CLAUDE_BIN: FAKE, CODEX_BIN: FAKE, GROK_WEB_BIN: FAKE_GROK,
   BRIDGE_CAPS_STATE: path.join(TMP, 'default-caps.json'),
 };
 
@@ -60,6 +61,7 @@ const ALL_MODELS = [
   'gemini-carbon', 'gemini-neon', 'gemini-hydrogen',
   'claude-opus', 'claude-sonnet', 'claude-fable',
   'codex-astra',
+  'grok-web-expert', 'grok-web-fast',
 ];
 
 async function launch(env = {}, options = {}) {
@@ -134,6 +136,7 @@ describe('bridge', () => {
     assert.deepEqual(await ids('/gemini/v1/models'), ['gemini-carbon', 'gemini-neon', 'gemini-hydrogen']);
     assert.deepEqual(await ids('/claude/v1/models'), ['claude-opus', 'claude-sonnet', 'claude-fable']);
     assert.deepEqual(await ids('/codex/v1/models'), ['codex-astra']);
+    assert.deepEqual(await ids('/grok/v1/models'), ['grok-web-expert', 'grok-web-fast']);
   });
 
   test('gemini chat completion', async () => {
@@ -196,6 +199,7 @@ describe('bridge', () => {
       'gemini-carbon': 'carbon', 'gemini-neon': 'neon', 'gemini-hydrogen': 'hydrogen',
       'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-fable': 'fable',
       'codex-astra': 'gpt-6.3-astra',
+      'grok-web-expert': 'Expert', 'grok-web-fast': 'Fast',
     };
     await Promise.all(
       Object.entries(expected).map(async ([model, cliModel]) => {
@@ -224,6 +228,8 @@ describe('bridge', () => {
       ['/claude/v1/chat/completions', undefined, 'claude', 'sonnet'],
       ['/claude/v1/chat/completions', '*', 'claude', 'sonnet'],
       ['/codex/v1/chat/completions', undefined, 'codex', 'gpt-6.3-astra'],
+      ['/grok/v1/chat/completions', undefined, 'grok', 'Expert'],
+      ['/grok/v1/chat/completions', '*', 'grok', 'Expert'],
     ];
     for (const [path, model, provider, cliModel] of cases) {
       const { status, info } = await chat(app, path, chatBody(model));
@@ -240,6 +246,9 @@ describe('bridge', () => {
       ['/claude/v1/chat/completions', 'high', 'opus'],
       ['/claude/v1/chat/completions', 'medium', 'sonnet'],
       ['/codex/v1/chat/completions', 'high', 'gpt-6.3-astra'],
+      ['/grok/v1/chat/completions', 'high', 'Expert'],
+      ['/grok/v1/chat/completions', 'medium', 'Expert'],
+      ['/grok/v1/chat/completions', 'low', 'Fast'],
     ];
     for (const [path, tier, cliModel] of cases) {
       const { status, info } = await chat(app, path, chatBody(tier));
@@ -257,6 +266,9 @@ describe('bridge', () => {
   test('provider path with another provider\'s model -> 400', async () => {
     assertError(await chat(app, '/gemini/v1/chat/completions', chatBody('claude-opus')), 400, 'model_provider_mismatch');
     assertError(await chat(app, '/codex/v1/chat/completions', chatBody('gemini-neon')), 400, 'model_provider_mismatch');
+    assertError(await chat(app, '/grok/v1/chat/completions', chatBody('gemini-neon')), 400, 'model_provider_mismatch');
+    assertError(await chat(app, '/claude/v1/chat/completions', chatBody('grok-web-expert')), 400, 'model_provider_mismatch');
+    assertError(await chat(app, '/gemini/v1/chat/completions', chatBody('grok-web-fast')), 400, 'model_provider_mismatch');
   });
 
   test('prompt is built from all messages, system first, text parts only', async () => {
@@ -366,6 +378,72 @@ describe('bridge', () => {
     assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-neon', '[[fake:exit3-quota]]')), 429, 'rate_limit_exceeded');
   });
 
+  test('grok-web chat completion: --model is always passed, prompt on stdin', async () => {
+    const { status, json, info } = await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-expert'));
+    assert.equal(status, 200);
+    assert.equal(json.model, 'grok-web-expert');
+    assert.equal(json.choices[0].finish_reason, 'stop');
+    assert.deepEqual(json.usage, { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+    assert.equal(info.provider, 'grok');
+    // --timeout 100: grok-web gives up by itself before the bridge's 120 s kill.
+    assert.deepEqual(info.args, ['--model', 'Expert', '--json', '--timeout', '100']);
+    assert.equal(info.prompt, 'User: Hello');
+    assert.deepEqual(info.cwdEntries, []);
+    assert.equal(existsSync(info.cwd), false);
+
+    const fast = await chat(app, '/v1/chat/completions', chatBody('Grok-Web-FAST'));
+    assert.equal(fast.status, 200);
+    assert.equal(fast.json.model, 'Grok-Web-FAST');
+    assert.deepEqual(fast.info.args, ['--model', 'Fast', '--json', '--timeout', '100']);
+    // The picker label may be longer than the name that was asked for.
+    assert.equal((await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-fast', '[[fake:grok-label]]'))).status, 200);
+  });
+
+  test('grok-web relogin_required (exit 41 or JSON error) -> 503 grok_relogin_required', async () => {
+    for (const scenario of ['grok-relogin', 'grok-relogin-exit-only', 'grok-relogin-json-only']) {
+      const result = await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-expert', `[[fake:${scenario}]]`));
+      assertError(result, 503, 'grok_relogin_required');
+      assert.equal(result.json.error.type, 'server_error');
+      assert.doesNotMatch(JSON.stringify(result.json), /cloudflare|signed_out/, 'the reason is not echoed');
+    }
+    // Exit code 41 means nothing for the other CLIs.
+    assertError(await chat(app, '/v1/chat/completions', chatBody('gemini-neon', '[[fake:grok-relogin-exit-only]]')), 503, 'cli_not_signed_in');
+  });
+
+  test('grok-web timeout (exit 4) -> 503 cli_timeout, as for gemini-web', async () => {
+    assertError(await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-expert', '[[fake:grok-timeout]]')), 503, 'cli_timeout');
+    assertError(await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-fast', '[[fake:timeout4]]')), 503, 'cli_timeout');
+  });
+
+  test('grok-web errors and bad output -> 503, rate limits on stderr -> 429', async () => {
+    const send = (scenario) => chat(app, '/grok/v1/chat/completions', chatBody('grok-web-expert', `[[fake:${scenario}]]`));
+    assertError(await send('grok-error'), 503, 'cli_error');
+    assertError(await send('grok-error-exit0'), 503, 'cli_error');
+    assertError(await send('crash'), 503, 'cli_error');
+    assertError(await send('badjson'), 503, 'cli_bad_output');
+    assertError(await send('grok-not-ok'), 503, 'cli_bad_output');
+    assertError(await send('ratelimit'), 429, 'rate_limit_exceeded');
+    assertError(await send('stdout-ratelimit-crash'), 503, 'cli_error');
+    assert.doesNotMatch(JSON.stringify((await send('grok-error')).json), /browser closed/);
+  });
+
+  test('grok-web answering with another model -> 503 grok_model_mismatch', async () => {
+    for (const model of ['grok-web-expert', 'grok-web-fast']) {
+      assertError(await chat(app, '/grok/v1/chat/completions', chatBody(model, '[[fake:grok-wrong-model]]')), 503, 'grok_model_mismatch');
+    }
+  });
+
+  test('grok-web calls are serialised, separately from gemini-web', async () => {
+    const [a, b, g] = (await Promise.all([
+      chat(app, '/grok/v1/chat/completions', chatBody('grok-web-fast', '[[fake:slow]]')),
+      chat(app, '/grok/v1/chat/completions', chatBody('grok-web-expert', '[[fake:slow]]')),
+      chat(app, '/gemini/v1/chat/completions', chatBody('gemini-hydrogen', '[[fake:slow]]')),
+    ])).map((r) => r.info);
+    const [first, second] = [a, b].sort((x, y) => x.start - y.start);
+    assert.ok(second.start >= first.end, 'grok runs must not overlap');
+    assert.ok(g.start < second.end && first.start < g.end, 'gemini runs alongside grok');
+  });
+
   test('other CLI failures and unreadable output -> 503', async () => {
     for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra']) {
       assertError(await chat(app, '/v1/chat/completions', chatBody(model, '[[fake:crash]]')), 503, 'cli_error');
@@ -455,9 +533,10 @@ describe('failure modes needing their own server', () => {
       GEMINI_WEB_BIN: '/nonexistent/gemini-web',
       CLAUDE_BIN: 'definitely-not-a-real-binary-xyz',
       CODEX_BIN: '/nonexistent/codex',
+      GROK_WEB_BIN: '/nonexistent/grok-web',
     });
     try {
-      for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra']) {
+      for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra', 'grok-web-expert']) {
         assertError(await chat(app, '/v1/chat/completions', chatBody(model)), 503, 'cli_not_found');
       }
     } finally {
@@ -472,6 +551,30 @@ describe('failure modes needing their own server', () => {
       const result = await chat(app, '/v1/chat/completions', chatBody('claude-sonnet', '[[fake:hang]]'));
       assertError(result, 503, 'cli_timeout');
       assert.ok(Date.now() - started < 5000, 'child should be killed promptly');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('BRIDGE_TIMEOUT_MS kills a hung grok-web and returns 503 cli_timeout', async () => {
+    const app = await launch({ BRIDGE_TIMEOUT_MS: '400' });
+    try {
+      const pidFile = newPidFile();
+      const started = Date.now();
+      const result = await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-expert', `[[fake:tree-hang]] [[pidfile:${pidFile}]]`));
+      assertError(result, 503, 'cli_timeout');
+      assert.ok(Date.now() - started < 5000, 'child should be killed promptly');
+      const { pid, grandchild } = await readPids(pidFile);
+      assert.ok(await waitFor(() => !alive(pid) && !alive(grandchild)), 'grok-web and its descendant must be gone');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('grok-web output over 8 MiB -> killed, 503 cli_output_too_large', async () => {
+    const app = await launch();
+    try {
+      assertError(await chat(app, '/grok/v1/chat/completions', chatBody('grok-web-fast', '[[fake:flood]]')), 503, 'cli_output_too_large');
     } finally {
       await app.close();
     }
@@ -1027,7 +1130,23 @@ describe('units', () => {
     assert.equal(blocked.tryAcquire(m), false);
   });
 
+  test('grokModelMatches', () => {
+    for (const [cliModel, label] of [['Expert', 'Expert'], ['Expert', 'expert'], ['Fast', 'Grok 4 Fast'], ['Fast', 'Fast']]) {
+      assert.equal(grokModelMatches(cliModel, label), true, `${cliModel} ${label}`);
+    }
+    for (const [cliModel, label] of [['Expert', 'Fast'], ['Fast', 'Auto'], ['Expert', 'default'], ['Expert', null], ['Expert', undefined], ['Expert', 7]]) {
+      assert.equal(grokModelMatches(cliModel, label), false, `${cliModel} ${label}`);
+    }
+  });
+
   test('resolveModel', () => {
+    assert.equal(resolveModel('GROK-web-Expert'), 'grok-web-expert');
+    assert.equal(resolveModel(undefined, 'grok'), 'grok-web-expert');
+    assert.equal(resolveModel('low', 'grok'), 'grok-web-fast');
+    assert.equal(resolveModel('medium', 'grok'), 'grok-web-expert');
+    assert.equal(resolveModel('grok-web-fast', 'grok'), 'grok-web-fast');
+    assert.throws(() => resolveModel('grok-web-fast', 'codex'), (e) => e.status === 400 && e.code === 'model_provider_mismatch');
+    assert.throws(() => resolveModel('grok', 'grok'), (e) => e.status === 404 && e.code === 'model_not_found');
     assert.equal(resolveModel('CLAUDE-Fable'), 'claude-fable');
     assert.equal(resolveModel('HIGH'), 'gemini-carbon');
     assert.equal(resolveModel(undefined, 'codex'), 'codex-astra');

@@ -220,7 +220,7 @@ export function mapUsage(usage) {
  * `detail` (a structured error field of the CLI's JSON) are inspected, never stdout.
  */
 function failure(provider, result, detail = '') {
-  const name = { gemini: 'gemini-web', claude: 'claude', codex: 'codex' }[provider];
+  const name = { gemini: 'gemini-web', claude: 'claude', codex: 'codex', grok: 'grok-web' }[provider];
   const text = `${result.stderr}\n${detail}`;
 
   if (result.spawnError) {
@@ -240,6 +240,9 @@ function failure(provider, result, detail = '') {
   }
   if (provider === 'gemini' && result.code === 4) {
     return unavailable('gemini-web timed out', 'cli_timeout');
+  }
+  if (provider === 'grok' && (result.code === 4 || detail === 'timeout')) {
+    return unavailable('grok-web timed out', 'cli_timeout');
   }
   if (AUTH_RE.test(text)) return unavailable(`${name} CLI is not signed in`, 'cli_not_signed_in');
   if (result.code === 0) return unavailable(`${name} CLI returned output that could not be read`, 'cli_bad_output');
@@ -272,6 +275,25 @@ export function geminiReportedMode(json) {
 // before the bridge has to kill it.
 export const GEMINI_WEB_TIMEOUT_SEC = 100;
 
+// grok-web's own reply timeout in seconds, below the bridge's 120 s for the same reason.
+export const GROK_WEB_TIMEOUT_SEC = 100;
+// grok-web exit code for "re-login required": signed out, no browser profile yet, or a
+// Cloudflare challenge in the way. With --json it also prints
+// {"ok":false,"error":"relogin_required","reason":"..."}.
+export const GROK_WEB_EXIT_RELOGIN = 41;
+
+const normLabel = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+
+/**
+ * grok-web --json reports in "model" the label read from the grok.com model picker, or
+ * the requested name when the label could not be read. It keeps the current model when
+ * the requested one is not offered, so the label is checked, the same way grok-web
+ * itself compares labels ("Expert" matches "Grok 4 Expert").
+ */
+export function grokModelMatches(cliModel, reported) {
+  return typeof reported === 'string' && normLabel(cliModel) !== '' && normLabel(reported).includes(normLabel(cliModel));
+}
+
 const PROVIDERS = {
   gemini: {
     binEnv: 'GEMINI_WEB_BIN',
@@ -283,6 +305,29 @@ const PROVIDERS = {
       if (!json || typeof json.response !== 'string') throw failure('gemini', result);
       if (!geminiModeMatches(cliModel, geminiReportedMode(json))) {
         throw unavailable('gemini-web answered with a different model from the one requested', 'gemini_model_mismatch');
+      }
+      return { text: json.response, usage: mapUsage(json.usage) };
+    },
+  },
+  grok: {
+    binEnv: 'GROK_WEB_BIN',
+    defaultBin: 'grok-web',
+    // The model choice persists in the grok.com profile between prompts, so --model is
+    // always passed explicitly.
+    args: (cliModel) => ['--model', cliModel, '--json', '--timeout', String(GROK_WEB_TIMEOUT_SEC)],
+    async parse(result, _outFile, cliModel) {
+      const json = parseJson(result.stdout);
+      const isObject = json !== null && typeof json === 'object' && !Array.isArray(json);
+      // "error" is one of grok-web's fixed codes: relogin_required, timeout, usage, error.
+      const error = isObject && json.ok === false && typeof json.error === 'string' ? json.error : '';
+      if (result.code === GROK_WEB_EXIT_RELOGIN || error === 'relogin_required') {
+        // 503, so that agentgateway evicts the target and fails over until someone logs in again.
+        throw unavailable('grok-web needs a new login (run: grok-web login)', 'grok_relogin_required');
+      }
+      if (result.code !== 0 || error) throw failure('grok', { ...result, code: result.code || 1 }, error);
+      if (!isObject || json.ok !== true || typeof json.response !== 'string') throw failure('grok', result);
+      if (!grokModelMatches(cliModel, json.model)) {
+        throw unavailable('grok-web answered with a different model from the one requested', 'grok_model_mismatch');
       }
       return { text: json.response, usage: mapUsage(json.usage) };
     },

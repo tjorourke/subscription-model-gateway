@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// Fake gemini-web / claude / codex for tests. It works out which CLI it is
-// standing in for from its arguments, and the prompt on stdin may contain a
+// Fake gemini-web / claude / codex / grok-web for tests. It works out which CLI it is
+// standing in for from its arguments (grok-web, whose arguments look like gemini-web's,
+// is started through fake-grok-web.js), and the prompt on stdin may contain a
 // [[fake:<scenario>]] directive to select a failure mode.
 
 import { spawn } from 'node:child_process';
 import { readdirSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
-const provider = args[0] === 'exec' ? 'codex' : args.includes('-p') ? 'claude' : 'gemini';
+const provider = args[0] === 'exec' ? 'codex' : args.includes('-p') ? 'claude' : process.env.FAKE_CLI_PROVIDER === 'grok' ? 'grok' : 'gemini';
 const start = Date.now();
 
 let prompt = '';
@@ -19,6 +20,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const fail = (code, message) => {
   process.stderr.write(`${message}\n`);
   process.exit(code);
+};
+// grok-web --json: an error is one JSON object on stdout, nothing on stderr.
+const failJson = (code, error, reason) => {
+  process.stdout.write(`${JSON.stringify({ ok: false, error, reason })}\n`, () => process.exit(code));
 };
 
 // Start a descendant that shares our stdio and ignores SIGTERM, and record both
@@ -117,6 +122,40 @@ switch (scenario) {
   case 'slow':
     await sleep(250);
     break;
+  case 'grok-relogin':
+    failJson(41, 'relogin_required', 'cloudflare_challenge');
+    await sleep(60_000);
+    break;
+  case 'grok-relogin-exit-only':
+    // Without --json semantics: only the exit code says so.
+    fail(41, "grok-web: Re-login required (signed_out): not signed in to grok.com. Run 'grok-web login'.");
+    break;
+  case 'grok-relogin-json-only':
+    failJson(1, 'relogin_required', 'signed_out');
+    await sleep(60_000);
+    break;
+  case 'grok-timeout':
+    failJson(4, 'timeout', 'reply_timeout');
+    await sleep(60_000);
+    break;
+  case 'grok-error':
+    failJson(1, 'error', 'browser closed unexpectedly');
+    await sleep(60_000);
+    break;
+  case 'grok-error-exit0':
+    failJson(0, 'error', 'something odd');
+    await sleep(60_000);
+    break;
+  case 'grok-not-ok':
+    process.stdout.write(JSON.stringify({ response: 'no ok flag', model: args[1] }));
+    process.exit(0);
+    break;
+  case 'grok-wrong-model':
+    reportedModel = args.includes('Expert') ? 'Fast' : 'Expert';
+    break;
+  case 'grok-label':
+    reportedModel = `Grok 4 ${args[1]}`;
+    break;
   default:
     break;
 }
@@ -145,6 +184,10 @@ if (provider === 'gemini') {
       durationMs: Date.now() - start,
       timestamp: new Date().toISOString(),
     }),
+  );
+} else if (provider === 'grok') {
+  process.stdout.write(
+    `${JSON.stringify({ ok: true, response: info, model: reportedModel ?? args[args.indexOf('--model') + 1], durationMs: Date.now() - start })}\n`,
   );
 } else if (provider === 'claude') {
   process.stdout.write(

@@ -80,6 +80,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
   const maxQueue = nonNegativeIntEnv(env.BRIDGE_MAX_QUEUE, 32);
   const limiters = {
     gemini: new Limiter(1, maxQueue), // one browser profile: strictly one at a time
+    grok: new Limiter(1, maxQueue), // the same for grok-web's profile
     shared: new Limiter(intEnv(env.BRIDGE_MAX_CONCURRENT, 4), maxQueue),
   };
   const capExceeded = (model) => rateLimited(`Local cap for model "${model}" has been reached`, 'local_cap_exceeded');
@@ -120,7 +121,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     res.on('close', () => {
       if (!res.writableEnded) abort.abort();
     });
-    const limiter = MODELS[model].provider === 'gemini' ? limiters.gemini : limiters.shared;
+    const limiter = limiters[MODELS[model].provider] ?? limiters.shared;
     // The deadline started when the request arrived, so time spent in the queue counts.
     const deadline = ctx.arrived + timeoutMs;
     let result;

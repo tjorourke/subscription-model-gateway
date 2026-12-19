@@ -1,6 +1,6 @@
 # cli-model-gateway
 
-A local model gateway for macOS. Subscription CLIs (`gemini-web`, `claude`, `codex`) are exposed as an OpenAI-compatible API, with Solo Enterprise for agentgateway in front to provide tier aliases, failover and a UI.
+A local model gateway for macOS. Subscription CLIs (`gemini-web`, `claude`, `codex`, `grok-web`) are exposed as an OpenAI-compatible API, with Solo Enterprise for agentgateway in front to provide tier aliases, failover and a UI.
 
 ## Architecture
 
@@ -11,21 +11,22 @@ client
 Solo Enterprise for agentgateway   127.0.0.1:18790 (proxy), 127.0.0.1:18791 (UI)
   |                                        \
   v                                         v
-cli-openai-bridge  127.0.0.1:18780       OpenRouter (overflow, image, grok)
+cli-openai-bridge  127.0.0.1:18780       OpenRouter (overflow, image, grok fallback)
   |
   v
-gemini-web | claude | codex   (local CLIs, one run per request)
+gemini-web | claude | codex | grok-web   (local CLIs, one run per request)
 ```
 
 | Directory | Contents |
 | --- | --- |
 | `cli-openai-bridge/` | Node.js bridge that runs each chat completion through a local CLI. No npm dependencies. |
 | `gemini-web/` | `gemini-web` CLI, which drives gemini.google.com with Playwright and a local browser profile. |
+| `grok-web/` | `grok-web` CLI, which drives grok.com the same way. |
 | `agentgateway/` | `agentgateway.yaml` and `scripts/run-agentgateway.sh`. |
 | `launchd/` | LaunchAgents for the bridge and for agentgateway. |
 | `scripts/` | `install-macos.sh`, which installs and restarts the LaunchAgents. |
 
-This repository is the canonical runtime: the LaunchAgents, the run script and the `gemini-web` launcher all run the code in `/Users/tomorourke/code/cli-model-gateway`. The earlier standalone checkouts (`~/code/cli-openai-bridge` and `~/code/gemini-web-cli`) are no longer used.
+This repository is the canonical runtime: the LaunchAgents, the run script and the `gemini-web` and `grok-web` launchers all run the code in `/Users/tomorourke/code/cli-model-gateway`. The earlier standalone checkouts (`~/code/cli-openai-bridge`, `~/code/gemini-web-cli` and `~/code/grok-web-cli`) are no longer used.
 
 Everything listens on loopback only. Remote access goes through Tailscale (see below).
 
@@ -42,26 +43,42 @@ Clients request an alias, not a concrete model:
 
 | Alias | Tried in order |
 | --- | --- |
-| `high` | `gemini-carbon`, `claude-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5` |
-| `medium` | `gemini-neon`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5` |
-| `low` | `gemini-hydrogen`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5` |
+| `high` | `gemini-carbon`, `claude-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
-| `grok` | OpenRouter `x-ai/grok-4.7` (direct) |
+| `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
-`high`, `medium` and `low` are virtual models with failover. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (7 retries after the first attempt) moves the request to the next target, so a single request can cascade through all four.
+`high`, `medium`, `low` and `grok` are virtual models with failover. The order in every tier is Gemini, Claude, Codex, OpenRouter, then grok.com through `grok-web` as the last resort. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (9 retries after the first attempt) moves the request to the next target, so a single request can cascade through all five, even if each takes two attempts before it is evicted. In the slowest case, where four targets each run into the 120 second bridge timeout, the last one only gets what is left of the 600 second request timeout.
 
-Without an `OPENROUTER_API_KEY` the gateway runs `agentgateway/agentgateway.no-openrouter.yaml`, which is generated from `agentgateway.yaml` without the OpenRouter models and targets: the tiers then end at `codex-astra`, `image` and `grok` do not exist, and nothing is ever sent to OpenRouter. After editing `agentgateway.yaml`, regenerate it with `node agentgateway/scripts/generate-no-openrouter.mjs` (a test fails when the two are out of sync).
+The explicit `grok` alias asks for Grok itself: it goes to grok.com through `grok-web` (model `grok-web-expert`, the Expert mode of the model picker) and falls back to OpenRouter `x-ai/grok-4.7`, which is the internal model `or-grok` (a model and a virtual model cannot share a name). `grok-web-fast` (Fast mode) exists as an internal model and on the bridge, but no alias uses it.
 
-Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the seven CLI-backed models (provider `custom`) to 0, because they run on subscriptions. OpenRouter models keep their built-in prices.
+Without an `OPENROUTER_API_KEY` the gateway runs `agentgateway/agentgateway.no-openrouter.yaml`, which is generated from `agentgateway.yaml` without the OpenRouter models and targets: the tiers then end `codex-astra`, `grok-web-expert`, `grok` routes to `grok-web-expert` only, `image` does not exist, and nothing is ever sent to OpenRouter. After editing `agentgateway.yaml`, regenerate it with `node agentgateway/scripts/generate-no-openrouter.mjs` (a test fails when the two are out of sync).
+
+Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the nine CLI-backed models (provider `custom`) to 0, because they run on subscriptions. OpenRouter models keep their built-in prices.
 
 Timeouts form a hierarchy, so that a hung CLI fails over instead of using up the whole request:
 
 | Setting | Value | Bounds |
 | --- | --- | --- |
-| `--timeout` passed to `gemini-web` | 100 seconds | waiting for the Gemini reply, so `gemini-web` reports its own timeout before the bridge has to stop it |
+| `--timeout` passed to `gemini-web` and `grok-web` | 100 seconds | waiting for the reply, so the CLI reports its own timeout before the bridge has to stop it |
 | `BRIDGE_TIMEOUT_MS` (bridge) | 120 seconds | one request in the bridge, including time spent in its queue, after which the bridge stops the CLI and answers 503 |
 | `llm.policies.timeout.backendRequestTimeout` | 150 seconds | one attempt against one target |
 | `llm.policies.timeout.requestTimeout` | 600 seconds | the whole request, across all retries |
+
+## grok-web
+
+`grok-web` drives grok.com with a browser profile that you sign in to once (`grok-web login`). The bridge serves it on `/grok/v1/chat/completions` as `grok-web-expert` and `grok-web-fast`, one request at a time, and always passes `--model`, because the model chosen in the picker persists in the profile between prompts.
+
+When grok.com is signed out, has no profile yet, or shows a Cloudflare check, `grok-web` exits with code 41 (with `--json`: `{"ok":false,"error":"relogin_required","reason":"..."}`). The bridge turns that into HTTP 503 with the error code `grok_relogin_required`, so agentgateway marks the target unhealthy and fails over: the tiers simply stop there, and `grok` goes to OpenRouter. A `grok-web` timeout (exit code 4) is 503 `cli_timeout`, as for `gemini-web`. Nothing recovers by itself: someone has to run `grok-web login` on the machine.
+
+For an alerter, `grok-web` keeps `~/.grok-web-cli/auth-state.json` (mode 0600, written atomically). While a new login is needed it holds:
+
+```json
+{"status":"relogin_required","reason":"cloudflare_challenge","since":"2026-12-19T10:00:00.000Z","notified":false}
+```
+
+`reason` is `signed_out`, `cloudflare_challenge` or `no_profile`. An alerter reads the file, and if `status` is `relogin_required` and `notified` is `false`, sends one alert and sets `notified` to `true`; later failures keep `since` and `notified`. After the next successful reply or login the file is reset to `{"status":"ok","lastOk":"..."}`. Timeouts and other errors do not change it. See `grok-web/README.md` for the details.
 
 ## Setup on macOS
 
@@ -75,6 +92,14 @@ Requirements: Node.js 20 or later (the LaunchAgent expects `/opt/homebrew/bin/no
    gemini-web login
    ```
 
+   The same for `grok-web`:
+
+   ```sh
+   cd grok-web && npm ci --omit=dev
+   ln -sf "$PWD/grok-web.sh" ~/.local/bin/grok-web
+   grok-web login
+   ```
+
 2. Install the Solo Enterprise for agentgateway binary to `~/.agentgateway/bin/agentgateway`, following the `setup/install/binary` page of the docs.
 
 3. Create the env file (next section).
@@ -85,9 +110,9 @@ Requirements: Node.js 20 or later (the LaunchAgent expects `/opt/homebrew/bin/no
    scripts/install-macos.sh
    ```
 
-`scripts/install-macos.sh` can be run again at any time, for example after pulling changes. It checks Node.js and the agentgateway binary, runs `npm ci --omit=dev` in `gemini-web` if `node_modules` is missing, lints both plists, copies them to `~/Library/LaunchAgents`, restarts both agents, stops the `gemini-web` daemon so that it reloads its code, and sets `~/.gemini-web-cli` to mode 0700 with 0600 files. It does not read or print secrets.
+`scripts/install-macos.sh` can be run again at any time, for example after pulling changes. It checks Node.js and the agentgateway binary, runs `npm ci --omit=dev` in `gemini-web` and `grok-web` where `node_modules` is missing, lints both plists, copies them to `~/Library/LaunchAgents`, restarts both agents, stops the `gemini-web` and `grok-web` daemons so that they reload their code, and sets `~/.gemini-web-cli` and `~/.grok-web-cli` to mode 0700 with 0600 files (inside `~/.grok-web-cli/profile`, the browser profile, only the directory itself is touched). It does not read or print secrets.
 
-The plists contain the absolute path `/Users/tomorourke/code/cli-model-gateway`; the install script refuses to run from any other location. `run-agentgateway.sh` uses the `agentgateway.yaml` in its parent directory, and `gemini-web.sh` runs the `bin/gemini-web.js` beside it. Set `AGENTGATEWAY_CONFIG` or `AGENTGATEWAY_BIN` to override the run script.
+The plists contain the absolute path `/Users/tomorourke/code/cli-model-gateway`; the install script refuses to run from any other location. `run-agentgateway.sh` uses the `agentgateway.yaml` in its parent directory, and `gemini-web.sh` and `grok-web.sh` run the `bin/gemini-web.js` and `bin/grok-web.js` beside them. Set `AGENTGATEWAY_CONFIG` or `AGENTGATEWAY_BIN` to override the run script.
 
 ## Env file
 
@@ -115,7 +140,7 @@ ENV
 | `com.tomorourke.cli-openai-bridge` | the bridge on `127.0.0.1:18780` | `~/Library/Logs/cli-openai-bridge.log` |
 | `com.tomorourke.agentgateway-cli` | `run-agentgateway.sh` | `~/Library/Logs/agentgateway-cli.log` |
 
-Both start at login and are restarted if they exit. `scripts/install-macos.sh` installs and restarts them. The bridge agent runs `cli-openai-bridge/src/server.js` from this repository with `GEMINI_WEB_BIN` set to `gemini-web/gemini-web.sh`.
+Both start at login and are restarted if they exit. `scripts/install-macos.sh` installs and restarts them. The bridge agent runs `cli-openai-bridge/src/server.js` from this repository with `GEMINI_WEB_BIN` set to `gemini-web/gemini-web.sh` and `GROK_WEB_BIN` set to `grok-web/grok-web.sh`, so neither depends on what `~/.local/bin` links to.
 
 To stop one: `launchctl bootout gui/$(id -u)/<label>`.
 
@@ -138,10 +163,11 @@ Note: neither the proxy nor the UI has any authentication of its own. Once serve
 ```sh
 (cd cli-openai-bridge && npm test)           # no dependencies needed
 (cd gemini-web && npm ci && npm test)
+(cd grok-web && npm test)
 ```
 
-Neither test suite calls the real CLIs or a real browser session, and neither needs port 18780 to be free.
+No test suite calls the real CLIs or a real browser session, and none needs port 18780 to be free.
 
 ## Smoke test
 
-`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`), the tiers `high`, `medium` and `low` through the gateway, streaming on `low`, the UI and the model list. It uses the Tailscale URLs on ports 8448 and 8449 and falls back to `127.0.0.1:18790` and `127.0.0.1:18791` when they cannot be reached. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.
+`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`, `grok-web-expert`, `grok-web-fast`), the tiers `high`, `medium` and `low` and the `grok` alias through the gateway (for `grok` it reports which backend model answered), streaming on `low`, the UI and the model list. It uses the Tailscale URLs on ports 8448 and 8449 and falls back to `127.0.0.1:18790` and `127.0.0.1:18791` when they cannot be reached. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.

@@ -11,6 +11,8 @@ env
 sessions.json
 usage.jsonl
 .gemini-web-profile/
+.grok-web-cli/
+auth-state.json
 
 # Dependencies, logs and clutter
 node_modules/

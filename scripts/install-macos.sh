@@ -31,17 +31,20 @@ for file in \
   "$root/agentgateway/agentgateway.yaml" \
   "$root/agentgateway/agentgateway.no-openrouter.yaml" \
   "$root/agentgateway/costs-local-zero.json" \
-  "$root/gemini-web/bin/gemini-web.js"; do
+  "$root/gemini-web/bin/gemini-web.js" \
+  "$root/grok-web/bin/grok-web.js"; do
   [ -f "$file" ] || die "missing $file"
 done
-for file in "$root/agentgateway/scripts/run-agentgateway.sh" "$root/gemini-web/gemini-web.sh"; do
+for file in "$root/agentgateway/scripts/run-agentgateway.sh" "$root/gemini-web/gemini-web.sh" "$root/grok-web/grok-web.sh"; do
   [ -x "$file" ] || die "$file is missing or not executable"
 done
 
-if [ ! -d "$root/gemini-web/node_modules" ]; then
-  say "installing gemini-web dependencies"
-  (cd "$root/gemini-web" && PATH="$(dirname "$node_bin"):$PATH" npm ci --omit=dev)
-fi
+for cli in gemini-web grok-web; do
+  if [ ! -d "$root/$cli/node_modules" ]; then
+    say "installing $cli dependencies"
+    (cd "$root/$cli" && PATH="$(dirname "$node_bin"):$PATH" npm ci --omit=dev)
+  fi
+done
 
 for label in $labels; do
   plutil -lint "$root/launchd/$label.plist" >/dev/null || die "launchd/$label.plist is not a valid plist"
@@ -56,10 +59,12 @@ for label in $labels; do
   launchctl bootout "$domain/$label" 2>/dev/null || true
 done
 
-# The gemini-web daemon keeps its JavaScript in memory. Stop it so that the next
-# request starts it again from this checkout.
-PATH="$(dirname "$node_bin"):$PATH" "$root/gemini-web/gemini-web.sh" daemon stop >/dev/null 2>&1 ||
-  say "warning: could not stop the gemini-web daemon"
+# The gemini-web and grok-web daemons keep their JavaScript in memory. Stop them so
+# that the next request starts them again from this checkout.
+for cli in gemini-web grok-web; do
+  PATH="$(dirname "$node_bin"):$PATH" "$root/$cli/$cli.sh" daemon stop >/dev/null 2>&1 ||
+    say "warning: could not stop the $cli daemon"
+done
 
 # --- Permissions ------------------------------------------------------------
 # gemini-web state (usage log, daemon log, sessions) is private to this user.
@@ -67,6 +72,16 @@ state_dir="$HOME/.gemini-web-cli"
 if [ -d "$state_dir" ] && [ ! -L "$state_dir" ]; then
   find "$state_dir" -type d -exec chmod 700 {} +
   find "$state_dir" -type f -exec chmod 600 {} +
+fi
+
+# The same for grok-web (auth-state.json, usage log, daemon log). Its browser profile
+# lives inside this directory: the profile directory itself is set to 0700, which keeps
+# everything in it private, and the files the browser manages inside it are left alone.
+state_dir="$HOME/.grok-web-cli"
+if [ -d "$state_dir" ] && [ ! -L "$state_dir" ]; then
+  find "$state_dir" -path "$state_dir/profile" -prune -o -type d -exec chmod 700 {} +
+  find "$state_dir" -path "$state_dir/profile" -prune -o -type f -exec chmod 600 {} +
+  if [ -d "$state_dir/profile" ] && [ ! -L "$state_dir/profile" ]; then chmod 700 "$state_dir/profile"; fi
 fi
 
 # --- Install and start --------------------------------------------------------

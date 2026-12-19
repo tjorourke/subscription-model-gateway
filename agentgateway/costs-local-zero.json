@@ -43,6 +43,18 @@
             "input": "0",
             "output": "0"
           }
+        },
+        "grok-web-expert": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
+        "grok-web-fast": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
         }
       }
     }

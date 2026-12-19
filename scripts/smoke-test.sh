@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end smoke test of the running stack: each backend through the bridge, the
-# virtual tiers through agentgateway, streaming, the UI and the model list.
+# virtual tiers and the grok alias through agentgateway, streaming, the UI and the
+# model list.
 # Prints one PASS/FAIL line per check and exits non-zero if any check failed.
 #
 # It sends real prompts ("Reply with OK") through the real CLIs, so it uses a little
@@ -69,14 +70,29 @@ error_code() {
   ' "$body" 2>/dev/null
 }
 
-# check_chat <label> <url> <model>: HTTP 200 and non-empty content.
+# backend_of <returned model>: which backend a gateway answer came from.
+backend_of() {
+  case "$1" in
+    grok-web-*) echo "grok-web via the bridge" ;;
+    gemini-* | claude-* | codex-*) echo "a CLI via the bridge" ;;
+    */*) echo "OpenRouter" ;;
+    *) echo "unknown backend" ;;
+  esac
+}
+
+# check_chat <label> <url> <model> [backend]: HTTP 200 and non-empty content. With
+# "backend" the PASS line also says which backend the returned model belongs to.
 check_chat() {
   local label="$1" url="$2" model="$3" code returned
   code="$(http_code -H 'Content-Type: application/json' -d "$(json_payload "$model")" "$url")"
   if [ "$code" != "200" ]; then
     fail "$label: HTTP $code$(error_code)"
   elif returned="$(completion_model)"; then
-    pass "$label: HTTP 200, returned model: $returned"
+    if [ "${4:-}" = "backend" ]; then
+      pass "$label: HTTP 200, answered by backend model: $returned ($(backend_of "$returned"))"
+    else
+      pass "$label: HTTP 200, returned model: $returned"
+    fi
   else
     fail "$label: HTTP 200 but the content was empty or unreadable"
   fi
@@ -95,6 +111,9 @@ for model in claude-opus claude-sonnet; do
   check_chat "bridge $model" "$bridge/claude/v1/chat/completions" "$model"
 done
 check_chat "bridge codex-astra" "$bridge/codex/v1/chat/completions" "codex-astra"
+for model in grok-web-expert grok-web-fast; do
+  check_chat "bridge $model" "$bridge/grok/v1/chat/completions" "$model"
+done
 
 # --- 2. Gateway: Tailscale URL, or loopback when it cannot be reached ---------------
 if [ -n "${GATEWAY_URL:-}" ]; then
@@ -110,6 +129,11 @@ echo "Gateway: $gateway"
 for tier in high medium low; do
   check_chat "gateway $tier" "$gateway/v1/chat/completions" "$tier"
 done
+
+# The explicit grok alias: grok-web-expert first, OpenRouter x-ai/grok-4.7 as the fallback
+# (grok-web-expert only when the gateway runs without an OpenRouter key). The returned
+# model shows which backend answered.
+check_chat "gateway grok" "$gateway/v1/chat/completions" "grok" backend
 
 # --- 3. Streaming on low --------------------------------------------------------
 code="$(http_code -N -H 'Content-Type: application/json' -d "$(json_payload low stream)" "$gateway/v1/chat/completions")"
@@ -139,13 +163,13 @@ if [ "$code" != "200" ]; then
   fail "GET $gateway/v1/models: HTTP $code"
 elif missing="$(node -e '
     const ids = (JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).data || []).map((m) => m.id);
-    const missing = ["high", "medium", "low"].filter((id) => !ids.includes(id));
+    const missing = ["high", "medium", "low", "grok"].filter((id) => !ids.includes(id));
     process.stdout.write(missing.join(", "));
     process.exit(missing.length ? 1 : 0);
   ' "$body" 2>/dev/null)"; then
-  pass "GET $gateway/v1/models: lists high, medium, low"
+  pass "GET $gateway/v1/models: lists high, medium, low, grok"
 else
-  fail "GET $gateway/v1/models: missing ${missing:-high, medium, low (unreadable answer)}"
+  fail "GET $gateway/v1/models: missing ${missing:-high, medium, low, grok (unreadable answer)}"
 fi
 
 echo
