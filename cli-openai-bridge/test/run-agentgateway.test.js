@@ -400,7 +400,7 @@ describe('run-agentgateway.sh and Vertex AI', () => {
       for (const profile of ['primary', 'secondary']) {
         assert.ok(result.text.includes(
           `    - name: claude-${profile}-fable\n      visibility: internal\n      provider:\n        custom:\n          formats:\n            - type: completions\n` +
-          `      params:\n        model: claude-opus-5-6\n        baseUrl: http://127.0.0.1:18780/claude/${profile}/v1\n` +
+          `      params:\n        model: claude-fable-5-2\n        baseUrl: http://127.0.0.1:18780/claude/${profile}/v1\n` +
           '      health:\n        unhealthyExpression: "response.code == 429 || response.code >= 500"\n' +
           '        eviction:\n          duration: 900s\n          consecutiveFailures: 1\n',
         ), profile);
@@ -594,7 +594,7 @@ describe('agentgateway configs', () => {
     const names = [...text.matchAll(/^ {4}- name: (\S+)$/gm)].map((match) => match[1]);
     assert.equal(new Set(names).size, names.length, names.join(' '));
     assert.match(text, /- name: or-grok\n\s+visibility: internal\n\s+provider: openrouter\n\s+params:\n\s+model: x-ai\/grok-4\.7\n/);
-    for (const [name, model] of [['or-super-high-fable', 'anthropic/claude-opus-5.6'], ['or-super-high-gemini', 'google/gemini-4-carbon']]) {
+    for (const [name, model] of [['or-super-high-fable', 'anthropic/claude-fable-5.2'], ['or-super-high-gemini', 'google/gemini-4-carbon']]) {
       assert.ok(text.includes(
         `    - name: ${name}\n      visibility: internal\n      provider: openrouter\n      params:\n        model: ${model}\n` +
         '        apiKey: "$OPENROUTER_API_KEY"\n      health:\n        unhealthyExpression: "response.code == 429 || response.code >= 500"\n' +
@@ -608,7 +608,7 @@ describe('agentgateway configs', () => {
     for (const [name, model, profile] of [
       ['claude-primary-opus', 'claude-opus', 'primary'], ['claude-primary-sonnet', 'claude-sonnet', 'primary'],
       ['claude-secondary-opus', 'claude-opus', 'secondary'], ['claude-secondary-sonnet', 'claude-sonnet', 'secondary'],
-      ['claude-primary-fable', 'claude-opus-5-6', 'primary'], ['claude-secondary-fable', 'claude-opus-5-6', 'secondary'],
+      ['claude-primary-fable', 'claude-fable-5-2', 'primary'], ['claude-secondary-fable', 'claude-fable-5-2', 'secondary'],
     ]) {
       assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${model}\\n\\s+baseUrl: http://__BRIDGE_HOST__:18780/claude/${profile}/v1\\n`), name);
     }
