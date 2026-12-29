@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -50,7 +51,10 @@ class Base(unittest.TestCase):
         self._env = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(self._env)))
         for var in ("AGENT_LOOP_AGENTIC_SPEND_URL", "AGENT_LOOP_SPEND_URL", "AGENT_LOOP_GATEWAY_URL",
-                    "AGENT_LOOP_GATEWAY_CONFIG", "AGENT_LOOP_OPENCODE_MODEL"):
+                    "AGENT_LOOP_GATEWAY_CONFIG", "AGENT_LOOP_OPENCODE_MODEL",
+                    "AGENT_LOOP_NOTIFY_BOT", "AGENT_LOOP_NOTIFY_ACCOUNT", "AGENT_LAUNCHER_NOTIFY_BOT",
+                    "AGENT_LAUNCHER_NOTIFY_ACCOUNT", "AGENT_LOOP_JOBS_DIR", "AGENT_LOOP_BROKER_URL",
+                    "AGENT_LOOP_BROKER_TOKENS"):
             os.environ.pop(var, None)
         os.environ["AGENT_LOOP_CONFIG"] = os.path.join(tempfile.gettempdir(), "agent-loop-no-such-config.env")
         self.mod = load()
@@ -418,10 +422,14 @@ class GatewayDefaults(Base):
 
 
 class Subcommands(Base):
-    def test_status_and_headroom_rewrite_to_tiers(self):
-        for cmd in ("status", "headroom", "tiers"):
+    def test_headroom_rewrites_to_tiers_and_status_to_jobs(self):
+        for cmd in ("headroom", "tiers"):
             self.assertEqual(self.mod.rewrite_argv([cmd]), ["--tiers"])
         # extra words keep it an ordinary prompt
+        self.assertEqual(self.mod.rewrite_argv(["status"]), ["--job-status="])
+        job = "alj-20261229-101500-abc123"
+        self.assertEqual(self.mod.rewrite_argv(["status", job]), ["--job-status=" + job])
+        self.assertEqual(self.mod.rewrite_argv(["status", "please"]), ["status", "please"])
         self.assertEqual(self.mod.rewrite_argv(["status", "of", "the", "build"]),
                          ["status", "of", "the", "build"])
 
@@ -939,6 +947,130 @@ class LauncherConfigPaths(Base):
         env = {"AGENT_LOOP_TIERS": "low", "AGENT_LAUNCHER_TIERS": "high", "AGENT_LAUNCHER_CONFIG": "x"}
         self.mod.apply_launcher_env_aliases(env)
         self.assertEqual(env["AGENT_LOOP_TIERS"], "high")
+
+class Jobs(Base):
+    TOKEN = "gb_" + "t" * 40
+
+    def setUp(self):
+        super().setUp()
+        self.posts = []
+        self.status_code = 200
+        test = self
+
+        class Stub(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.posts.append((self.headers["X-Broker-Token"], body))
+                raw = json.dumps({"job_id": "job_1", "error": "nope"}).encode()
+                self.send_response(test.status_code)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Stub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        tokens = os.path.join(self.home, "tokens.local")
+        with open(tokens, "w") as fh:
+            fh.write("personal=" + self.TOKEN + "\n")
+        os.environ["AGENT_LOOP_BROKER_TOKENS"] = tokens
+        os.environ["AGENT_LOOP_BROKER_URL"] = f"http://127.0.0.1:{server.server_port}"
+        self.mod.NOTIFY_RETRY_DELAYS = (0, 0, 0)
+
+    def finished_job(self, code=0, prompt="say hello", bot="dr-eggbot", account="personal"):
+        job = self.mod.Job(caller="t", bot=bot, account=account, prompt=prompt, cwd=self.home)
+        spawned = []
+        self.mod.spawn_notifier = lambda path, record: spawned.append(path)
+        stderr, sys.stderr = sys.stderr, open(os.devnull, "w")
+        try:
+            job.start()
+            job.log("hello\n" + "token=" + "s" * 30 + "\n" + self.TOKEN + "\n")
+            job.finish(code)
+        finally:
+            sys.stderr.close()
+            sys.stderr = stderr
+        return job, spawned
+
+    def record(self, job):
+        with open(job.path) as fh:
+            return json.load(fh)
+
+    def test_status_file_and_redaction(self):
+        job, spawned = self.finished_job(prompt="x" * 500, bot="")
+        rec = self.record(job)
+        self.assertEqual((rec["state"], rec["exit_code"], rec["bot"]), ("done", 0, None))
+        self.assertEqual(len(rec["prompt"]), 200)
+        self.assertIn("hello", rec["log_tail"])
+        self.assertEqual(spawned, [])
+        with open(job.log_path) as fh:
+            text = fh.read() + json.dumps(rec)
+        self.assertNotIn(self.TOKEN, text)
+        self.assertNotIn("s" * 30, text)
+        self.assertEqual(os.stat(job.path).st_mode & 0o777, 0o600)
+
+    def test_notice_payload(self):
+        job, spawned = self.finished_job(code=1)
+        self.assertEqual(spawned, [job.path])
+        self.assertEqual(self.mod.send_notice(job.path), 0)
+        token, body = self.posts[0]
+        self.assertEqual(token, self.TOKEN)
+        self.assertEqual((body["to_account"], body["target_bot"], body["classification"]),
+                         ("personal", "dr-eggbot", "public"))
+        self.assertEqual(body["subject"], "launcher job failed: say hello")
+        self.assertEqual(body["metadata"]["kind"], "launcher_notice")
+        self.assertNotIn(self.TOKEN, json.dumps(body))
+        self.assertEqual(self.record(job)["notify"], "accepted")
+
+    def test_notice_failure_is_retried_then_recorded(self):
+        self.status_code = 403
+        job, _ = self.finished_job()
+        self.mod.send_notice(job.path)
+        rec = self.record(job)
+        self.assertEqual(len(self.posts), 4)
+        self.assertEqual((rec["state"], rec["notify"], rec["notify_error"]), ("done", "error", "HTTP 403 nope"))
+
+    def test_missing_account_token(self):
+        job, _ = self.finished_job(account="work")
+        self.mod.send_notice(job.path)
+        self.assertEqual(self.posts, [])
+        self.assertIn("no bot-broker token", self.record(job)["notify_error"])
+
+    def test_signal_stops_child_and_marks_job_failed(self):
+        stub = os.path.join(self.home, "claude")
+        pidfile = os.path.join(self.home, "child.pid")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\necho $$ > " + pidfile + "\necho working >&2\nexec sleep 60\n")
+        os.chmod(stub, 0o755)
+        jobs = os.path.join(self.home, "jobs")
+        env = dict(os.environ, HOME=self.home, AGENT_LOOP_JOBS_DIR=jobs, AGENT_LOOP_BIN_CLAUDE=stub,
+                   AGENT_LOOP_BIN_CODEX="/nonexistent", AGENT_LOOP_BIN_OPENCODE="/nonexistent",
+                   AGENT_LOOP_GATEWAY_URL=f"http://127.0.0.1:{unused_port()}")
+        for var in ("SSH_CONNECTION", "SSH_TTY"):
+            env.pop(var, None)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            if os.path.exists(pidfile):
+                os.unlink(pidfile)
+            proc = subprocess.Popen([sys.executable, PATH, "--workdir", self.home, "go"], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(proc.kill)
+            deadline = time.time() + 30
+            while not (os.path.exists(pidfile) and open(pidfile).read().strip()) and time.time() < deadline:
+                time.sleep(0.05)
+            child = int(open(pidfile).read())
+            proc.send_signal(sig)
+            self.assertEqual(proc.wait(timeout=20), 128 + sig)
+            newest = max((os.path.join(jobs, n) for n in os.listdir(jobs) if n.endswith(".json")),
+                         key=os.path.getmtime)
+            with open(newest) as fh:
+                rec = json.load(fh)
+            self.assertEqual((rec["state"], rec["exit_code"]), ("failed", 128 + sig))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

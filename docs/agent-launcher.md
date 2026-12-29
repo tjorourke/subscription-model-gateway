@@ -136,7 +136,7 @@ The `claude` command line has no advisor flag. For a planner and reviewer pass u
 ## Everyday commands
 
 ```sh
-agent-launcher tiers                      # gateway status, tiers, failover order (also: status, headroom)
+agent-launcher tiers                      # gateway status, tiers, failover order (also: headroom)
 agent-launcher                            # on a terminal with no prompt: interactive mode
 agent-launcher -i                         # interactive mode, with the picker on a terminal
 agent-launcher -i --no-picker             # interactive mode, straight into the first working CLI
@@ -157,6 +157,26 @@ agent-launcher help                       # short help; --help-all lists every f
 `--advisor` runs three stages: a plan on the strongest tier, the implementation on `--tier`, and a review on the strongest tier. The plan and a stage journal are written to the working directory.
 
 Sessions carry context across turns and across CLIs. When the next CLI cannot continue the previous one's native session, a rolling handoff of the earlier turns is passed in the prompt. Older sessions made before profile routing resume on `~/.claude`.
+
+## Jobs and finish notices
+
+Every prompt run (one-shot or `--advisor`, not interactive or `--dry-run`) is a job. At the start agent-launcher prints `job <id> status <path>` on stderr, then keeps two private files in `~/.local/share/agent-launcher-jobs/`:
+
+- `<job_id>.json`: `job_id`, `caller`, `bot`, `account`, `prompt` (first 200 characters), `cwd`, `started_at`, `ended_at`, `state` (`running`, `done` or `failed`), `exit_code`, `duration_seconds`, `pid`, `status_path`, `log_path`, `log_tail` (last 20 lines), and `notify` / `notify_error` when a notice was asked for.
+- `<job_id>.log`: progress lines and CLI output.
+
+```sh
+agent-launcher status                                  # recent jobs
+agent-launcher status alj-20261229-101500-abc123       # one job
+agent-launcher --notify-bot dr-eggbot "echo hello"     # wake a bot when the job ends
+agent-launcher --notify-bot dr-eggbot --notify-account work "..."
+```
+
+`AGENT_LAUNCHER_NOTIFY_BOT` and `AGENT_LAUNCHER_NOTIFY_ACCOUNT` (default `personal`) do the same as the flags. They are removed from the CLIs' environment, so nested runs do not send their own notices.
+
+When the job ends, including on SIGTERM, SIGINT or SIGHUP, a detached process sends the notice to bot-broker, from and to the notify account, using that account's token in `~/.local/share/bot-broker/tokens.local`. It needs a `<account> -> <account>/broker-router` route. It tries once and retries three times, then records `notify_error`. The job's own exit status is never changed. `notify: "accepted"` means bot-broker took the notice, not that the webhook succeeded; check `broker-ctl jobs` for delivery. SIGKILL cannot be trapped: such a job shows as `lost` and sends nothing.
+
+The broker posts this to the account's Broker Router: `event` `job.created`, `job_id` (the broker's), `from_account`, `to_account`, `target_bot`, `untrusted_origin`, and `data` with `subject` (`launcher job done|failed: <title>`), `body`, `reply_to_bot` and `metadata`. `data.metadata.kind` is `launcher_notice`; `metadata` also carries `launcher_job_id`, `state`, `exit_code`, `duration_seconds`, `caller`, `status_path` and `log_path`. The classification is `public`. Known token and key shapes are redacted from the notice and the job files, but that is a filter, not a guarantee.
 
 ## Running the tests
 
