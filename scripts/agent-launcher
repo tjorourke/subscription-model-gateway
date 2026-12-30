@@ -646,9 +646,10 @@ def claude_model_for_tier(tier: str) -> str:
     }[tier_family(tier)]
 
 
-# Set by the interactive picker: a claude --model alias that replaces the
+# Set by the interactive picker, or by AGENT_LAUNCHER_CLAUDE_MODEL for
+# non-interactive runs: a claude --model alias that replaces the
 # tier-to-model mapping for this run. None keeps the mapping.
-CLAUDE_MODEL_OVERRIDE: str | None = None
+CLAUDE_MODEL_OVERRIDE: str | None = os.environ.get("AGENT_LAUNCHER_CLAUDE_MODEL") or None
 
 
 def claude_model(tier: str) -> str:
