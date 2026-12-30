@@ -290,6 +290,8 @@ They can be set in the env file or in the environment of `run-agentgateway.sh`. 
 
 The bridge and agentgateway start at login and are restarted if they exit. The repository holds them as `launchd/<label>.plist.template`, and `scripts/install-macos.sh` renders and installs them. It also stops and removes the retired `local.subscription-model-gateway.token-sync` and `local.subscription-model-gateway.injector` agents if they are still installed.
 
+`launchd/local.subscription-model-gateway.kagent-jwks.plist.template` is optional and not installed by the script. It refreshes the JWKS files of the kind-solobot routes once a day, see `docs/kind-solobot-gateway.md`.
+
 To stop one: `launchctl bootout gui/$(id -u)/<label>`.
 
 ## Customising your config

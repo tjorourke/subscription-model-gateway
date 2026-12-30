@@ -81,6 +81,27 @@ llm:
         key: 'apiKey.name == "kagent-cluster" ? "kagent-cluster" : uuid()'
     # END kagent-ratelimit
 
+# --- under each llm.models entry: ---
+  models:
+  - name: EXAMPLE_MODEL   # every model the kagent-cluster key may call carries this guard
+    # BEGIN hardening-guard
+    guardrails:
+      request:
+        - regex:
+            action: reject
+            rules:
+              - builtin: creditCard
+              # SSN written with separators. The ssn builtin also matches any bare 9-digit
+              # number, which rejected web_search results (a 9-digit article id in a URL).
+              - pattern: '\b\d{3}-\d{2}-\d{4}\b|\b\d{3} \d{2} \d{4}\b'
+              - pattern: 'sk-[A-Za-z0-9_-]{20,}'
+              - pattern: 'gh[pousr]_[A-Za-z0-9]{36}'
+              - pattern: 'AKIA[0-9A-Z]{16}'
+          rejection:
+            status: 400
+            body: "request rejected: remove card numbers or credentials"
+    # END hardening-guard
+
 # --- under routes: ---
 routes:
 # BEGIN kagent-routes

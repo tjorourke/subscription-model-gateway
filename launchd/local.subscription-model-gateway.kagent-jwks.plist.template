@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Optional, kind-solobot only (docs/kind-solobot-gateway.md). scripts/install-macos.sh
+     does not install this agent. Replace __HOME__ and load it by hand. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.subscription-model-gateway.kagent-jwks</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__HOME__/.config/agentgateway/kagent/refresh-jwks.sh</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<key>PATH</key>
+		<string>__HOME__/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>4</integer>
+		<key>Minute</key>
+		<integer>5</integer>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/agentgateway-kagent-jwks.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/agentgateway-kagent-jwks.log</string>
+</dict>
+</plist>

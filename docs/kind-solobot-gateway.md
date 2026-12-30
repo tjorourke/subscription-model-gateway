@@ -45,8 +45,47 @@ get `uuid()`, a bucket of their own each time. Other keys keep 60 requests/min a
 20M tokens/min.
 
 JWKS are files, not URLs. The gateway fetches a JWKS URL while it loads its config, so a
-URL would stop the gateway from starting whenever the cluster is down. Run
-`refresh-jwks.sh` after a Keycloak realm key or Agent Substrate key rotation.
+URL would stop the gateway from starting whenever the cluster is down. `refresh-jwks.sh`
+fetches both documents again and touches the live config only when one changed. The
+LaunchAgent `local.subscription-model-gateway.kagent-jwks` runs it daily at 04:05 and logs
+to `~/Library/Logs/agentgateway-kagent-jwks.log`; run it by hand straight after a Keycloak
+realm key or Agent Substrate key rotation. `scripts/install-macos.sh` does not install this
+agent:
+
+```bash
+label=local.subscription-model-gateway.kagent-jwks
+sed "s|__HOME__|$HOME|g" launchd/$label.plist.template > ~/Library/LaunchAgents/$label.plist
+plutil -lint ~/Library/LaunchAgents/$label.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/$label.plist
+launchctl kickstart "gui/$(id -u)/$label"   # one run now
+```
+
+### Request guard and tool results
+
+A request guard reads tool call results as well as the system prompt and the messages, so
+whatever a search tool returns is checked too. The `ssn` builtin matches any bare 9-digit
+number, with or without separators. A `web_search` result that linked a news article with
+a 9-digit id (`.../articleshow/137128102.cms`) was therefore rejected with HTTP 400, and
+the agent's task failed. The guard in `kagent.example.yaml` keeps `creditCard` (Luhn
+checked, so a random 16-digit id does not match) and the credential patterns, and replaces
+`ssn` with a pattern that needs the separators:
+
+```yaml
+- pattern: '\b\d{3}-\d{2}-\d{4}\b|\b\d{3} \d{2} \d{4}\b'
+```
+
+Checked on the live gateway after the change, as a user message and as a tool result:
+
+| Text | Before | After |
+|---|---|---|
+| `137128102` (article id) | 400 | 200 |
+| `137-12-8102`, `137 12 8102` | 400 | 400 |
+| `4111 1111 1111 1111`, `4111111111111111` (test card) | 400 | 400 |
+| `AKIAIOSFODNN7EXAMPLE`, `ghp_` + 36 characters, `sk-` + 24 characters | 400 | 400 |
+
+What is given up: a US Social Security number typed as nine digits in a row is no longer
+rejected. Narrowing `scope` to leave out `toolOutput` was the other option and was not
+taken, because it would also let card numbers and keys in tool results through.
 
 ## Deploy
 
