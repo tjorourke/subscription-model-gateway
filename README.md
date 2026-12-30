@@ -84,7 +84,7 @@ For every claude launch, agent-launcher sets `ANTHROPIC_BASE_URL` to the gateway
 
 - Gateway `cli` on `127.0.0.1:18790` serves the OpenAI paths, such as `POST /v1/chat/completions`.
 - Gateway `ui` on `127.0.0.1:18791` serves the enterprise UI.
-- A SQLite database at `~/.config/agentgateway/data.db` backs the UI's Analytics and Logs pages.
+- A SQLite database backs the UI's Analytics and Logs pages: `~/.config/agentgateway/data.db` for the native gateway, and the `agentgateway-data` Docker volume for OrbStack. `scripts/backup-agentgateway-db.sh` copies the volume's database to `~/.config/agentgateway/backups/db/`.
 - Admin and stats listeners are on `127.0.0.1:15000` and `127.0.0.1:15020`.
 
 For a failover alias, agentgateway tries the targets in this order.

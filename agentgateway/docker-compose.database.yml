@@ -1,0 +1,15 @@
+# Keeps the request log and budget database on a Docker named volume inside the
+# OrbStack VM. SQLite locking and WAL files are not reliable over the Mac shared
+# folder. The matching setting is config.database.url:
+#   sqlite:///var/lib/agentgateway/data.db
+# The volume is external so "docker compose down -v" cannot remove it.
+# scripts/deploy-orbstack.sh creates it and gives it to the container user.
+services:
+  agentgateway:
+    volumes:
+      - agentgateway-data:/var/lib/agentgateway
+
+volumes:
+  agentgateway-data:
+    name: agentgateway-data
+    external: true

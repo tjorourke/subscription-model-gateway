@@ -280,6 +280,10 @@ render_config() {
   REPLY="$text"
   replace_literal "$REPLY" "__BRIDGE_HOST__" "$bridge_host"
   replace_literal "$REPLY" "__BIND_ADDRESS__" "$bind_address"
+  # The container keeps its database on a Docker volume, not the shared folder.
+  if [[ "$runtime_home" == /gateway ]]; then
+    replace_literal "$REPLY" "sqlite://__HOME__/.config/agentgateway/data.db" "sqlite:///var/lib/agentgateway/data.db"
+  fi
   replace_literal "$REPLY" "__HOME__" "$runtime_home"
   replace_literal "$REPLY" "__REPO_DIR__" "$runtime_repo"
   render_vertex "$REPLY" "$source"
@@ -319,6 +323,14 @@ if [ -n "$render_only" ]; then
   render_config "$source_config" "$render_only"
   echo "$render_only"
   exit 0
+fi
+
+# The native gateway uses its own data.db on the Mac and cannot see the container's
+# volume. Running both would split history and budgets, so refuse.
+if command -v docker >/dev/null 2>&1 &&
+  [[ -n "$(docker ps -q --filter label=com.docker.compose.project=subscription-model-gateway --filter label=com.docker.compose.service=agentgateway 2>/dev/null)" ]]; then
+  echo "run-agentgateway.sh: the OrbStack gateway is running; stop it before starting the native one." >&2
+  exit 1
 fi
 
 # config.database points at a SQLite file in this directory, so make sure it exists.

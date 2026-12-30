@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Start OrbStack and select its Docker context before running this script.
-# Stop any native gateway first. Both deployments share ports and data.db.
+# Stop any native gateway first. Both deployments share ports.
+# The container's database is on the agentgateway-data Docker volume, not in
+# ~/.config/agentgateway. See agentgateway/docker-compose.database.yml.
 #
 # Safe to run repeatedly. The config is rendered and patched in a temporary file
 # and validated before it can replace the live one. The live config is the source
@@ -41,6 +43,11 @@ unset OPENROUTER_API_KEY VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGI
 export BRIDGE_HOST=host.docker.internal BIND_ADDRESS=0.0.0.0
 
 compose=(docker compose --env-file "$dir/env" -f "$root/agentgateway/docker-compose.yml")
+compose+=(-f "$root/agentgateway/docker-compose.database.yml")
+# A new volume belongs to root; the container runs as the Mac user.
+docker volume create agentgateway-data >/dev/null
+docker run --rm --network none -v agentgateway-data:/data alpine:3.21 \
+  sh -c "chown -R $AGW_UID:$AGW_GID /data && chmod 700 /data"
 adc="$HOME/.config/gcloud/application_default_credentials.json"
 if [[ -f "$adc" && -r "$adc" ]]; then
   compose+=(-f "$root/agentgateway/docker-compose.gcloud.yml")
@@ -173,9 +180,11 @@ if [[ -n "$keep" ]]; then
 fi
 
 chmod 600 "$live"
-for db in "$dir/data.db" "$dir/data.db-wal" "$dir/data.db-shm"; do
-  if [[ -f "$db" ]]; then chmod 600 "$db"; fi
-done
+# A restored or hand-edited config must not put SQLite back on the shared folder.
+if ! grep -Eq '^[[:space:]]*url: sqlite:///var/lib/agentgateway/data\.db[[:space:]]*$' "$live"; then
+  echo "Refusing to deploy: config.database.url in $live must be sqlite:///var/lib/agentgateway/data.db" >&2
+  exit 1
+fi
 
 # Compose recreates the container if its definition changed and starts it if it is
 # stopped. A changed config file alone does not count, so force that case, and also
