@@ -136,6 +136,20 @@ Each delivery carries `X-Broker-Signature: t=<unix>,v1=HMAC_SHA256(key, "<t>.<ra
 key with `broker-ctl route signing-secret --from A --to B --bot NAME --out FILE`. Redirects are not
 followed.
 
+## Launcher finish notices
+
+`agent-launcher --notify-bot <slug>` sends a job to its own account (`personal -> personal` or
+`work -> work`), which falls back to that account's `broker-router` route. The webhook is the usual
+`job.created` payload with `target_bot` set to the slug and `data.metadata.kind` set to
+`launcher_notice`; Broker Router forwards it to that bot. The classification is `public`.
+
+```bash
+read -rs URL; export URL            # that account's Broker Router webhook
+broker-ctl route set --from personal --to personal --bot broker-router --url-env URL \
+  --max-classification public       # add --auth-header/--secret-env if the webhook needs them
+unset URL
+```
+
 ## Adapters
 
 | Adapter | Wake body | Reply aliases | Status |

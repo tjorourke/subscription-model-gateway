@@ -25,7 +25,14 @@ SERVICE = "bot-broker"
 VERSION = "2.1.0"
 LEVELS = {"public": 0, "internal": 1, "confidential": 2}
 # Hard caps per direction. Routes can only tighten these. Unknown pairs: public.
-CAPS = {("personal", "work"): "internal", ("work", "personal"): "public"}
+CAPS = {
+    ("personal", "work"): "internal",
+    ("work", "personal"): "public",
+    ("ciera", "personal"): "internal",
+    ("ciera", "work"): "internal",
+    ("personal", "ciera"): "internal",
+    ("work", "ciera"): "public",
+}
 STATUSES = ("queued", "delivered", "waiting_approval", "approved", "rejected",
             "completed", "failed", "expired", "dismissed")
 TERMINAL = ("rejected", "completed", "failed", "expired", "dismissed")
@@ -265,8 +272,13 @@ class Broker:
                            (adapter, from_account, to_account, target_bot))
 
     def route(self, db, from_account, to_account, target_bot):
-        return db.execute("SELECT * FROM routes WHERE from_account=? AND to_account=? AND target_bot=?",
-                          (from_account, to_account, target_bot)).fetchone()
+        row = db.execute("SELECT * FROM routes WHERE from_account=? AND to_account=? AND target_bot=?",
+                         (from_account, to_account, target_bot)).fetchone()
+        if row is None and target_bot != "broker-router":
+            # Fallback: deliver to the account's Broker Router, which forwards to target_bot.
+            row = db.execute("SELECT * FROM routes WHERE from_account=? AND to_account=? AND target_bot=?",
+                             (from_account, to_account, "broker-router")).fetchone()
+        return row
 
     @staticmethod
     def hard_cap(from_account, to_account):
