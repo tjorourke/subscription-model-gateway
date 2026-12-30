@@ -1,0 +1,677 @@
+# yaml-language-server: $schema=https://docs.solo.io/agentgateway/standalone/latest/reference/configuration/config.json
+# Excerpts of the live standalone config (~/.config/agentgateway/run/container.yaml) that make
+# this gateway the only gateway of the kind-solobot cluster. They are fragments, each shown
+# under the key it lives in, not a complete config. No key, hash or token is in this file:
+# credentials and JWKS are files under ~/.config/agentgateway/kagent/ (private).
+# KEYCLOAK_PUBLIC_HOST stands for the public Keycloak host name.
+
+# --- top level ---
+# BEGIN kagent-accesslog
+# OTLP access logs to the collector that feeds kagent's ClickHouse (NodePort 30417), for
+# the kagent listener and for the kagent-cluster key's model calls only.
+frontendPolicies:
+  accessLog:
+    add:
+      user: 'has(jwt.sub) ? jwt.sub : ""'
+    otlp:
+      host: solobot-control-plane:30417
+      protocol: grpc
+      filter: 'destination.port == 18800 || destination.port == 18801 || (has(apiKey.name) && apiKey.name == "kagent-cluster")'
+# END kagent-accesslog
+
+# --- under gateways: ---
+gateways:
+  # BEGIN kagent-gateways
+  # A2A and MCP for the kind-solobot cluster (was the in-cluster agentgateway-proxy).
+  kagent:
+    bindAddress: 0.0.0.0
+    port: 18800
+  # Actor-token MCP servers (relay, web). kagent will not mix user-token and actor-token
+  # servers behind one destination, so they keep a listener of their own (was 8082).
+  kagent-actor:
+    bindAddress: 0.0.0.0
+    port: 18801
+  # END kagent-gateways
+
+# --- under llm.budgets: ---
+llm:
+  budgets:
+  # BEGIN kagent-budget
+  # Was EnterpriseAgentgatewayBudget llm-v1-day: 500M tokens a day, Block.
+  - name: kagent-cluster-daily
+    subject:
+      keyName: kagent-cluster
+    limit:
+      unit: Tokens
+      amount: 500000000
+    window:
+      rolling: 24h
+    onBudgetExceeded: Block
+  # END kagent-budget
+
+# --- under llm.policies: (the first two rules existed; only the first key changed) ---
+  policies:
+    # BEGIN showcase-rate-limit
+    localRateLimit:
+      - maxTokens: 60
+        tokensPerFill: 60
+        fillInterval: 60s
+        type: requests
+        # kagent-ratelimit: kagent-cluster has its own request limit below.
+        key: 'apiKey.name == "kagent-cluster" ? uuid() : apiKey.name'
+    # END showcase-rate-limit
+    # BEGIN hardening-token-limit
+      - maxTokens: 20000000
+        tokensPerFill: 20000000
+        fillInterval: 60s
+        type: tokens
+        key: 'apiKey.name'
+    # END hardening-token-limit
+    # BEGIN kagent-ratelimit
+    # Was AgentgatewayPolicy llm-v1-limits: 120 requests/min and 4M tokens/min.
+      - maxTokens: 120
+        tokensPerFill: 120
+        fillInterval: 60s
+        type: requests
+        key: 'apiKey.name == "kagent-cluster" ? "kagent-cluster" : uuid()'
+      - maxTokens: 4000000
+        tokensPerFill: 4000000
+        fillInterval: 60s
+        type: tokens
+        key: 'apiKey.name == "kagent-cluster" ? "kagent-cluster" : uuid()'
+    # END kagent-ratelimit
+
+# --- under routes: ---
+routes:
+# BEGIN kagent-routes
+# The kind-solobot cluster's A2A and MCP routes, moved from the in-cluster agentgateway.
+# Same paths as before (/agents/..., /mcp/<server>/), same issuers and audiences, and the
+# tool rules of the mcp-tools-* policies. Backends are NodePorts on the kind node. JWKS are
+# files (kagent/refresh-jwks.sh) so that this gateway starts when the cluster is down.
+  - name: kagent-a2a
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /agents/
+    policies:
+      a2a: {}
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      authorization:
+        rules:
+          - '(jwt.iss == "http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder" || jwt.iss == "https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder") && (size(request.path.split(''/'')) <= 3 || !request.path.split(''/'')[3].startsWith(''bot-'') || (has(jwt.preferred_username) && request.path.split(''/'')[3].startsWith(''bot-'' + jwt.preferred_username + ''-'')))'
+    backends:
+      - host: solobot-worker:31083
+
+  - name: mcp-approvals
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/approvals
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: approvals
+              mcp:
+                host: http://solobot-worker:31106/mcp
+
+  - name: mcp-ci-pipeline
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/ci-pipeline
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["list_pipelines", "get_pipeline_status", "trigger_build"]'
+    backends:
+      - mcp:
+          targets:
+            - name: ci-pipeline
+              mcp:
+                host: http://solobot-worker:31102/mcp
+
+  - name: mcp-confluence-kb
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/confluence-kb
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: confluence-kb
+              mcp:
+                host: http://solobot-worker:31103/mcp
+
+  - name: mcp-content
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/content
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["load_skill", "draft_blog_post", "edit_blog_post", "list_blog_drafts", "lint_lab_content", "notify_slack", "publish_blog_post", "verify_lab_evidence", "revise_lab_pr", "request_lab_approval", "publish_lab_pr", "promote_lab_pr", "list_lab_prs", "cleanup_lab_pr"]'
+    backends:
+      - mcp:
+          targets:
+            - name: content
+              mcp:
+                host: http://solobot-worker:31110/mcp
+
+  - name: mcp-filesystem
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/filesystem
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: filesystem
+              mcp:
+                host: http://solobot-worker:31095/mcp
+
+  - name: mcp-jira
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/jira
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: jira
+              mcp:
+                host: http://solobot-worker:31100/mcp
+
+  - name: mcp-kagent-api
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/kagent-api
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["call_mcp_app_tool", "check_health", "create_agent_session", "create_agent_template", "create_checkpoint", "create_harness", "create_model_config", "create_prompt_template", "create_sandbox", "create_scheduled_run", "create_session", "create_session_checkpoint", "create_session_share", "create_tool_server", "delete_agent_session", "delete_agent_template", "delete_checkpoint", "delete_harness", "delete_model_config", "delete_prompt_template", "delete_sandbox", "delete_scheduled_run", "delete_session", "delete_session_checkpoint", "delete_tool_server", "fork_session", "fork_session_from_checkpoint", "get_actor_request_stats", "get_actor_request_timeseries", "get_agent_session", "get_agent_template", "get_agents_runs_timeseries", "get_chat_trace_details", "get_checkpoint", "get_crash_reasons", "get_current_user", "get_current_user_roles", "get_entity_graph", "get_execution_graph", "get_fleet_activation_stats", "get_image_cache_hit_ratio", "get_model_config", "get_operations", "get_operations_timeseries", "get_prompt_template", "get_sandbox", "get_sandbox_process", "get_scheduled_run", "get_scheduled_run_execution", "get_session", "get_session_checkpoint", "get_substrate_summary", "get_task", "get_token_count", "get_token_count_timeseries", "get_total_agent_runs", "get_version", "get_worker_capacity_timeseries", "get_worker_pool_occupancy", "invoke_agent", "kill_sandbox_process", "list_actor_requests", "list_agent_sessions", "list_agent_templates", "list_agents", "list_chat_traces", "list_checkpoints", "list_configured_providers", "list_harnesses", "list_mcp_app_tools", "list_model_configs", "list_namespaces", "list_prompt_templates", "list_provider_models", "list_sandbox_templates", "list_sandboxes", "list_scheduled_run_executions", "list_scheduled_runs", "list_session_checkpoints", "list_session_shares", "list_sessions", "list_snapshots", "list_substrate_actors", "list_substrate_workers", "list_supported_model_providers", "list_supported_models", "list_tasks", "list_tool_server_types", "list_tool_servers", "list_tools", "open_agent_ui", "read_mcp_app_resource", "read_sandbox_file", "read_sandbox_outputs", "rename_session", "resume_sandbox", "revoke_session_share", "show_agent_activity", "show_resources", "start_sandbox_process", "suspend_sandbox", "trigger_scheduled_run", "update_agent_template", "update_checkpoint_name", "update_model_config", "update_prompt_template", "update_scheduled_run", "update_session_name", "write_sandbox_file"]'
+    backends:
+      - mcp:
+          targets:
+            - name: kagent
+              mcp:
+                host: http://solobot-worker:31083/mcp
+
+  - name: mcp-lab-validator
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/lab-validator
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["validate_lab", "check_cluster_health"]'
+    backends:
+      - mcp:
+          targets:
+            - name: lab-validator
+              mcp:
+                host: http://solobot-worker:31112/mcp
+
+  - name: mcp-linkedin
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/linkedin
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["draft_linkedin_post", "list_linkedin_drafts", "publish_linkedin_post"]'
+    backends:
+      - mcp:
+          targets:
+            - name: linkedin
+              mcp:
+                host: http://solobot-worker:31111/mcp
+
+  - name: mcp-memory
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/memory
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: memory
+              mcp:
+                host: http://solobot-worker:31097/mcp
+
+  - name: mcp-pagerduty
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/pagerduty
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: pagerduty
+              mcp:
+                host: http://solobot-worker:31101/mcp
+
+  - name: mcp-platform
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/platform
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["create_schedule"]'
+    backends:
+      - mcp:
+          targets:
+            - name: platform
+              mcp:
+                host: http://solobot-worker:31107/mcp
+
+  - name: mcp-slack
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/slack
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: slack
+              mcp:
+                host: http://solobot-worker:31099/mcp
+
+  - name: mcp-sqlite
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/sqlite
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: sqlite
+              mcp:
+                host: http://solobot-worker:31096/mcp
+
+  - name: mcp-utils
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/utils
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'false'
+    backends:
+      - mcp:
+          targets:
+            - name: utils
+              mcp:
+                host: http://solobot-worker:31091/mcp
+
+  - name: mcp-relay
+    gateways:
+      - kagent-actor
+    matches:
+      - path:
+          pathPrefix: /mcp/relay
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: https://idp.ate-system.svc
+            audiences: [solobot-mcp]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/ate-idp-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["update_instructions", "list_agents", "create_file"]'
+    backends:
+      - mcp:
+          targets:
+            - name: relay
+              mcp:
+                host: http://solobot-worker:31090/mcp
+
+  - name: mcp-web
+    gateways:
+      - kagent-actor
+    matches:
+      - path:
+          pathPrefix: /mcp/web
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: https://idp.ate-system.svc
+            audiences: [solobot-mcp]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/ate-idp-jwks.json
+      mcpAuthorization:
+        rules:
+          - 'mcp.tool.name in ["web_search", "fetch_page"]'
+    backends:
+      - mcp:
+          targets:
+            - name: web
+              mcp:
+                host: http://solobot-worker:31093/mcp
+
+  - name: mcp-builder
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/builder
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: false
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      authorization:
+        rules:
+          - '!has(mcp.tool) || (has(jwt.groups) && mcp.tool.target == "builder" && jwt.groups.exists(g, g == "mcp:builder:" + mcp.tool.name || g == "mcp:builder:*"))'
+    backends:
+      - mcp:
+          targets:
+            - name: builder
+              mcp:
+                host: http://host.docker.internal:18796/mcp
+              policies:
+                backendAuth:
+                  key:
+                    value:
+                      file: /gateway/.config/agentgateway/kagent/builder-bridge.token
+                    location:
+                      header:
+                        name: X-Builder-Token
+
+  - name: mcp-github-live
+    gateways:
+      - kagent
+    matches:
+      - path:
+          pathPrefix: /mcp/github-live
+    policies:
+      jwtAuth:
+        mode: strict
+        preserveToken: true
+        providers:
+          - issuer: http://keycloak.keycloak.svc.cluster.local:8080/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+          - issuer: https://KEYCLOAK_PUBLIC_HOST:8455/realms/agentbuilder
+            audiences: [kagent-enterprise-api]
+            jwks:
+              file: /gateway/.config/agentgateway/kagent/keycloak-jwks.json
+      authorization:
+        rules:
+          - '!has(mcp.tool) && (size(request.body) == 0 || json(request.body).method != "tools/call")'
+          - 'has(mcp.tool) && mcp.tool.target == "github-live" && mcp.tool.name != "" && has(jwt.groups) && jwt.groups.exists(g, g == "mcp:github-live:" + mcp.tool.name || g == "mcp:github-live:*")'
+    backends:
+      - mcp:
+          targets:
+            - name: github-live
+              mcp:
+                host: https://api.githubcopilot.com/mcp/
+              policies:
+                backendAuth:
+                  key:
+                    value:
+                      file: /gateway/.config/agentgateway/kagent/github-mcp-pat.token
+                    location:
+                      header:
+                        name: Authorization
+                        prefix: "Bearer "
+# END kagent-routes

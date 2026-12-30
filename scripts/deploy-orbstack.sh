@@ -60,12 +60,16 @@ for overlay in \
   "$dir/showcase/docker-compose.showcase.yml" \
   "$dir/docker-compose.pr9787.yml" \
   "$dir/docker-compose.broker-public.yml" \
+  "$dir/docker-compose.kagent.yml" \
   "$dir/hardening/docker-compose.hardening.yml"; do
   if [[ -f "$overlay" ]]; then compose+=(-f "$overlay"); fi
 done
 
+# The kagent overlay gives the running container a fixed address on the kind network;
+# a validation run gets another one so that the two never collide.
 validate() {
-  "${compose[@]}" run --rm --no-deps agentgateway --validate-only -f "$in_container/$1"
+  AGW_KIND_IP="${AGW_KIND_VALIDATE_IP:-192.168.97.249}" \
+    "${compose[@]}" run --rm --no-deps agentgateway --validate-only -f "$in_container/$1"
 }
 
 # Renders and patches into $tmp and validates it. It is called in a condition,

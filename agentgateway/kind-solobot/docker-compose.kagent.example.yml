@@ -1,0 +1,19 @@
+# kind-solobot consolidation: this gateway is the cluster's only gateway.
+# - 18800: A2A and user-token MCP for the cluster (pods use http://host.orb.internal:18800).
+# - 18801: actor-token MCP (relay, web); kagent needs these on a destination of their own.
+# - kind network with a fixed address: the cluster's NetworkPolicies admit this address only
+#   (agentgateway/kind-solobot/standalone-access.yaml). deploy-orbstack.sh validates with a
+#   different address, so a validation run never collides with the running container.
+services:
+  agentgateway:
+    ports:
+      - "127.0.0.1:18800:18800"
+      - "127.0.0.1:18801:18801"
+    networks:
+      default:
+        priority: 1000
+      kind:
+        ipv4_address: ${AGW_KIND_IP:-192.168.97.250}
+networks:
+  kind:
+    external: true

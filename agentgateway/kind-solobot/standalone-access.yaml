@@ -1,0 +1,375 @@
+# NodePort access from the standalone agentgateway container to the MCP servers and the
+# kagent controller in the kind-solobot cluster. The standalone container is attached to
+# the `kind` Docker network with the fixed address 192.168.97.250 (see
+# docker-compose.kagent.example.yml) and calls http://solobot-worker:<nodePort>.
+#
+# externalTrafficPolicy: Local keeps the caller's source address, so the NetworkPolicies
+# below admit the standalone gateway only. Node port = 23000 + service port.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: approvals-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: approvals-mcp
+  ports:
+    - name: http
+      port: 8106
+      targetPort: 8106
+      nodePort: 31106
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ci-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: ci-mcp
+  ports:
+    - name: http
+      port: 8102
+      targetPort: 8102
+      nodePort: 31102
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kb-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: kb-mcp
+  ports:
+    - name: http
+      port: 8103
+      targetPort: 8103
+      nodePort: 31103
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: content-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: content-mcp
+  ports:
+    - name: http
+      port: 8110
+      targetPort: 8110
+      nodePort: 31110
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: filesystem-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: filesystem-mcp
+  ports:
+    - name: http
+      port: 8095
+      targetPort: 8095
+      nodePort: 31095
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jira-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: jira-mcp
+  ports:
+    - name: http
+      port: 8100
+      targetPort: 8100
+      nodePort: 31100
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lab-validator-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: lab-validator-mcp
+  ports:
+    - name: http
+      port: 8112
+      targetPort: 8112
+      nodePort: 31112
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: linkedin-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: linkedin-mcp
+  ports:
+    - name: http
+      port: 8111
+      targetPort: 8111
+      nodePort: 31111
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memory-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: memory-mcp
+  ports:
+    - name: http
+      port: 8097
+      targetPort: 8097
+      nodePort: 31097
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pagerduty-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: pagerduty-mcp
+  ports:
+    - name: http
+      port: 8101
+      targetPort: 8101
+      nodePort: 31101
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: platform-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: platform-mcp
+  ports:
+    - name: http
+      port: 8107
+      targetPort: 8107
+      nodePort: 31107
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: relay-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: relay
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+      nodePort: 31090
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: slack-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: slack-mcp
+  ports:
+    - name: http
+      port: 8099
+      targetPort: 8099
+      nodePort: 31099
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sqlite-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: sqlite-mcp
+  ports:
+    - name: http
+      port: 8096
+      targetPort: 8096
+      nodePort: 31096
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: utils-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: utils-mcp
+  ports:
+    - name: http
+      port: 8091
+      targetPort: 8091
+      nodePort: 31091
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-mcp-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: web-mcp
+  ports:
+    - name: http
+      port: 8093
+      targetPort: 8093
+      nodePort: 31093
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kagent-controller-agw
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/instance: kagent
+    app.kubernetes.io/name: kagent-enterprise
+  ports:
+    - name: http
+      port: 8083
+      targetPort: 8083
+      nodePort: 31083
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-servers-from-standalone-agentgateway
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [approvals-mcp, ci-mcp, kb-mcp, content-mcp, filesystem-mcp, jira-mcp, lab-validator-mcp, linkedin-mcp, memory-mcp, pagerduty-mcp, platform-mcp, relay, slack-mcp, sqlite-mcp, utils-mcp, web-mcp]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.97.250/32
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kagent-controller-from-standalone-agentgateway
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: controller
+      app.kubernetes.io/instance: kagent
+      app.kubernetes.io/name: kagent-enterprise
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.97.250/32
+      ports:
+        - port: 8083
+          protocol: TCP
+---
+# Agent Substrate IdP, for the JWKS that verifies actor tokens (relay and web).
+apiVersion: v1
+kind: Service
+metadata:
+  name: idp-agw
+  namespace: ate-system
+  labels:
+    app.kubernetes.io/part-of: standalone-agentgateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: ate-idp-server
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+      nodePort: 31443
