@@ -8,19 +8,45 @@
 # --- top level ---
 # BEGIN kagent-accesslog
 # OTLP access logs to the collector that feeds kagent's ClickHouse (NodePort 30417), for
-# the kagent listener and for the kagent-cluster key's model calls only.
+# the kagent listeners and for the cluster's model calls (actor tokens, and the backend's key).
 frontendPolicies:
   accessLog:
     add:
       user: 'has(jwt.sub) ? jwt.sub : ""'
+      # The agent the agentid plugin resolved for an actor token; empty for API-key callers.
+      agent: 'has(agentid.agent) ? agentid.agent : ""'
+      agent_uid: 'has(agentid.uid) ? agentid.uid : ""'
+      agent_session: 'has(agentid.sessionId) ? agentid.sessionId : ""'
+      agent_source: 'has(agentid.agent) ? "agentid" : ""'
+      atespace: 'has(jwt.iss) && jwt.iss == "https://idp.ate-system.svc" ? jwt["actor.ate.dev"].atespace : ""'
+      llm_auth: 'has(jwt.iss) ? "actorJwt" : (has(apiKey.name) ? "apiKey:" + apiKey.name : "")'
     otlp:
       host: solobot-control-plane:30417
       protocol: grpc
-      filter: 'destination.port == 18800 || destination.port == 18801 || (has(apiKey.name) && apiKey.name == "kagent-cluster")'
+      filter: 'destination.port == 18800 || destination.port == 18801 || (has(apiKey.name) && apiKey.name == "solobot-backend") || (destination.port == 18790 && has(jwt.iss))'
 # END kagent-accesslog
+
+# --- under config: ---
+config:
+  standardAttributes:
+    keyName: apiKey.name
+    # Budget subjects. Plugin metadata is readable here, in rate-limit keys and in authorisation.
+    agent: 'agentid.agent'
+    atespace: 'jwt["actor.ate.dev"].atespace'
 
 # --- under gateways: ---
 gateways:
+  # The model listener. TLS on the port itself, certificate from a local CA
+  # (~/.config/agentgateway/tls). Pods call https://host.orb.internal:18790/v1; the CA is trusted
+  # by Agent Substrate's egress gateway (atenet-egress) and by clients on the Mac
+  # (NODE_EXTRA_CA_CERTS, curl --cacert). Tailscale Serve fronts it with https+insecure://127.0.0.1:18790.
+  cli:
+    bindAddress: 0.0.0.0
+    port: 18790
+    protocol: HTTPS
+    tls:
+      cert: /gateway/.config/agentgateway/tls/gateway.crt
+      key: /gateway/.config/agentgateway/tls/gateway.key
   # BEGIN kagent-gateways
   # A2A and MCP for the kind-solobot cluster (was the in-cluster agentgateway-proxy).
   kagent:
@@ -36,54 +62,98 @@ gateways:
 # --- under llm.budgets: ---
 llm:
   budgets:
-  # BEGIN kagent-budget
-  # Was EnterpriseAgentgatewayBudget llm-v1-day: 500M tokens a day, Block.
-  - name: kagent-cluster-daily
+  # Every agent, and every atespace, has a daily budget of its own.
+  - name: per-agent-daily
     subject:
-      keyName: kagent-cluster
+      agent: "*"
+    limit:
+      unit: Tokens
+      amount: 100000000
+    window:
+      rolling: 24h
+    onBudgetExceeded: Block
+  - name: per-atespace-daily
+    subject:
+      atespace: "*"
     limit:
       unit: Tokens
       amount: 500000000
     window:
       rolling: 24h
     onBudgetExceeded: Block
-  # END kagent-budget
 
-# --- under llm.policies: (the first two rules existed; only the first key changed) ---
+# --- under llm.policies: ---
   policies:
-    # BEGIN showcase-rate-limit
+    # Agent identity. Agents share ModelConfigs (actorJwt audiences [agw-llm, kagent-agent-info],
+    # no key). The plugin (agentgateway/plugins/agentid) asks kagent which Agent the token's
+    # session belongs to and publishes agentid.agent ("<namespace>/<name>"), agentid.uid and
+    # agentid.sessionId. No answer: 403. API-key callers: untouched.
+    plugins:
+    - name: agentid
+      plugin: /gateway/.config/agentgateway/plugins/agentid/plugin.so
+      order: postAuthentication
+      config:
+        lookupUrl: http://solobot-worker:31083   # kagent controller, NodePort (standalone-access.yaml)
+        issuer: https://idp.ate-system.svc
+    # A caller is a named API key or an Agent Substrate actor. Both checks are permissive so that
+    # either credential can sit in Authorization; one must have succeeded.
+    requireAuthentication:
+    - jwtAuth
+    - apiKey
+    jwtAuth:
+      mode: permissive
+      preserveToken: true   # the plugin needs the token; it removes Authorization itself
+      providers:
+        - issuer: https://idp.ate-system.svc
+          audiences: [agw-llm]
+          jwks:
+            file: /gateway/.config/agentgateway/kagent/ate-idp-jwks.json
+    authorization:
+      rules:
+        # An actor must be resolved to an Agent of its own atespace.
+        - '!has(jwt.iss) || (destination.port == 18790 && jwt.iss == "https://idp.ate-system.svc" && agentid.agent.startsWith(jwt["actor.ate.dev"].atespace + "/"))'
+    apiKey:
+      mode: permissive
+      # keys: [...]   hashes only, in the private live config
+    # A local rate limit list applies every rule to every request, so a rule is scoped by its
+    # bucket key: requests it does not mean get uuid(), a bucket of their own each time.
     localRateLimit:
       - maxTokens: 60
         tokensPerFill: 60
         fillInterval: 60s
         type: requests
-        # kagent-ratelimit: kagent-cluster has its own request limit below.
-        key: 'apiKey.name == "kagent-cluster" ? uuid() : apiKey.name'
-    # END showcase-rate-limit
-    # BEGIN hardening-token-limit
+        key: 'has(apiKey.name) ? apiKey.name : uuid()'
       - maxTokens: 20000000
         tokensPerFill: 20000000
         fillInterval: 60s
         type: tokens
-        key: 'apiKey.name'
-    # END hardening-token-limit
-    # BEGIN kagent-ratelimit
-    # Was AgentgatewayPolicy llm-v1-limits: 120 requests/min and 4M tokens/min.
+        key: 'has(apiKey.name) ? apiKey.name : uuid()'
+      # Per agent: 60 requests and 2M tokens a minute.
+      - maxTokens: 60
+        tokensPerFill: 60
+        fillInterval: 60s
+        type: requests
+        key: 'has(jwt.iss) ? agentid.agent : uuid()'
+      - maxTokens: 2000000
+        tokensPerFill: 2000000
+        fillInterval: 60s
+        type: tokens
+        key: 'has(jwt.iss) ? agentid.agent : uuid()'
+      # All actor tokens together: 120 requests and 4M tokens a minute (was llm-v1-limits).
       - maxTokens: 120
         tokensPerFill: 120
         fillInterval: 60s
         type: requests
-        key: 'apiKey.name == "kagent-cluster" ? "kagent-cluster" : uuid()'
+        key: 'has(jwt.iss) ? "substrate" : uuid()'
       - maxTokens: 4000000
         tokensPerFill: 4000000
         fillInterval: 60s
         type: tokens
-        key: 'apiKey.name == "kagent-cluster" ? "kagent-cluster" : uuid()'
-    # END kagent-ratelimit
+        key: 'has(jwt.iss) ? "substrate" : uuid()'
 
 # --- under each llm.models entry: ---
   models:
-  - name: EXAMPLE_MODEL   # every model the kagent-cluster key may call carries this guard
+  - name: EXAMPLE_MODEL   # every model the cluster's agents may call carries this guard
     # BEGIN hardening-guard
     guardrails:
       request:

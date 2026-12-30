@@ -49,6 +49,7 @@ import glob
 import hashlib
 import json
 import os
+import ssl
 import re
 import secrets
 import shutil
@@ -157,8 +158,60 @@ LAST_SESSION = os.path.join(STATE_DIR, "last-session")
 # agentgateway OpenAI-compatible proxy (/v1 is appended). The default is the
 # local gateway; point AGENT_LOOP_GATEWAY_URL at another host (for example a
 # Tailscale Serve URL) to use a remote one. No key is needed or stored here.
-GATEWAY_URL = os.environ.get(
-    "AGENT_LOOP_GATEWAY_URL", "http://127.0.0.1:18790"
+#
+# The local listener serves TLS with a certificate from the gateway's own CA
+# (~/.config/agentgateway/tls/ca.crt, AGENT_LOOP_GATEWAY_CA to change it). The
+# CA is added to the default trust roots for calls made here and handed to a
+# claude child as NODE_EXTRA_CA_CERTS. A listener that still speaks plain HTTP
+# is detected and used as such, so the same launcher works on both.
+GATEWAY_CA = os.environ.get(
+    "AGENT_LOOP_GATEWAY_CA", os.path.expanduser("~/.config/agentgateway/tls/ca.crt")
+)
+LOCAL_GATEWAY = ("127.0.0.1", 18790)
+
+
+def gateway_ssl_context() -> ssl.SSLContext:
+    """Default trust roots plus the gateway's local CA, when that file exists."""
+    ctx = ssl.create_default_context()
+    try:
+        if os.path.isfile(GATEWAY_CA):
+            ctx.load_verify_locations(GATEWAY_CA)
+    except (ssl.SSLError, OSError):
+        pass
+    return ctx
+
+
+def local_gateway_url(probe_timeout: float = 1.5) -> str:
+    """https://127.0.0.1:18790 when the local listener speaks TLS, else http."""
+    host, port = LOCAL_GATEWAY
+    try:
+        with socket.create_connection((host, port), timeout=probe_timeout) as raw:
+            raw.settimeout(probe_timeout)
+            with gateway_ssl_context().wrap_socket(raw, server_hostname=host):
+                pass
+        return f"https://{host}:{port}"
+    except ssl.SSLCertVerificationError:
+        # TLS, but not trusted: stay on https so that the failure is visible.
+        return f"https://{host}:{port}"
+    except ssl.SSLError:
+        return f"http://{host}:{port}"
+    except OSError:
+        # Not reachable now. TLS is the normal state once the CA file exists.
+        return f"{'https' if os.path.isfile(GATEWAY_CA) else 'http'}://{host}:{port}"
+
+
+_LOCAL_GATEWAY_URL = None
+
+
+def _local_gateway_default() -> str:
+    global _LOCAL_GATEWAY_URL
+    if _LOCAL_GATEWAY_URL is None:
+        _LOCAL_GATEWAY_URL = local_gateway_url()
+    return _LOCAL_GATEWAY_URL
+
+
+GATEWAY_URL = (
+    os.environ.get("AGENT_LOOP_GATEWAY_URL") or _local_gateway_default()
 ).rstrip("/")
 # agentgateway virtual model (tier) that opencode should request. The provider
 # name differs per machine, so when AGENT_LOOP_OPENCODE_MODEL is unset the
@@ -487,7 +540,7 @@ def gateway_models(timeout: float = 10.0) -> tuple[bool, str, list[str]]:
         headers["x-agw-api-key"] = api_key
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=gateway_ssl_context()) as resp:
             if resp.status != 200:
                 return False, f"HTTP {resp.status} from {url}", []
             data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -679,8 +732,9 @@ def codex_effort_for_tier(tier: str) -> str:
 # AGENT_LAUNCHER_ANTHROPIC_BASE_URL (or AGENT_LOOP_ANTHROPIC_BASE_URL) overrides the
 # URL; set it empty to leave
 # ANTHROPIC_BASE_URL as the environment has it.
-CLAUDE_PASSTHROUGH_BASE_URL = os.environ.get(
-    "AGENT_LOOP_ANTHROPIC_BASE_URL", "http://127.0.0.1:18790"
+_env_base = os.environ.get("AGENT_LOOP_ANTHROPIC_BASE_URL")
+CLAUDE_PASSTHROUGH_BASE_URL = (
+    _local_gateway_default() if _env_base is None else _env_base
 ).strip().rstrip("/")
 # Old gateway tier names pinned by the plugin setup. Left in place they would be
 # sent to Anthropic as model names, so they are dropped from the claude child.
@@ -700,6 +754,14 @@ def claude_passthrough_env(base: dict | None = None) -> dict:
     env = dict(base or {})
     if CLAUDE_PASSTHROUGH_BASE_URL:
         env["ANTHROPIC_BASE_URL"] = CLAUDE_PASSTHROUGH_BASE_URL
+        # claude runs on Node, which adds this file to its built-in roots.
+        if (
+            CLAUDE_PASSTHROUGH_BASE_URL.startswith("https://")
+            and os.path.isfile(GATEWAY_CA)
+            and "NODE_EXTRA_CA_CERTS" not in env
+            and not os.environ.get("NODE_EXTRA_CA_CERTS")
+        ):
+            env["NODE_EXTRA_CA_CERTS"] = GATEWAY_CA
     env["ANTHROPIC_AUTH_TOKEN"] = None
     env["ANTHROPIC_API_KEY"] = None
     for var in _CLAUDE_MODEL_ENV_VARS:
@@ -1549,6 +1611,7 @@ def add_opencode_gateway_auth(extra_env: dict, model: str) -> None:
     allowed = {
         origin(GATEWAY_URL),
         origin("http://127.0.0.1:18790"),
+        origin("https://127.0.0.1:18790"),
         origin("https://toms-mac-mini-2.tail6aa58b.ts.net:8448"),
     }
     if not url or origin(url) not in allowed:
@@ -1707,6 +1770,7 @@ def add_claude_gateway_auth(extra_env: dict) -> None:
     allowed = {
         origin(GATEWAY_URL),
         origin("http://127.0.0.1:18790"),
+        origin("https://127.0.0.1:18790"),
         origin("https://toms-mac-mini-2.tail6aa58b.ts.net:8448"),
     }
     if not url or origin(url) not in allowed:

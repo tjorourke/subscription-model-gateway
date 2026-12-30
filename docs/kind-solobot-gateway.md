@@ -6,7 +6,7 @@ cluster. The in-cluster gateway (namespace `agentgateway-system`) was removed on
 
 | Traffic | Pods call | Auth at the gateway |
 |---|---|---|
-| Models | `http://host.orb.internal:18790/v1` | API key `kagent-cluster` (Bearer or `x-agw-api-key`) |
+| Models | `https://host.orb.internal:18790/v1` (TLS, local CA) | Agent Substrate actor token, audiences `agw-llm` and `kagent-agent-info`; the `agentid` plugin resolves the agent |
 | A2A `/agents/<ns>/<agent>/` and user-token MCP `/mcp/<server>/` | `http://host.orb.internal:18800` | Keycloak JWT, audience `kagent-enterprise-api` |
 | Actor-token MCP `/mcp/relay/`, `/mcp/web/` | `http://host.orb.internal:18801` | Agent Substrate IdP JWT, audience `solobot-mcp` |
 
@@ -30,19 +30,64 @@ the Mac itself, gets no answer from those node ports.
 
 | Was (cluster) | Is (standalone) |
 |---|---|
-| `llm-v1-limits` 120 requests/min, 4M tokens/min | `llm.policies.localRateLimit`, two rules for key `kagent-cluster` |
-| `llm-v1-budget` / `llm-v1-day` 500M tokens/day, Block | `llm.budgets[]` `kagent-cluster-daily` |
+| `llm-v1-limits` 120 requests/min, 4M tokens/min | `llm.policies.localRateLimit`: all actor tokens together, plus 60 requests/min and 2M tokens/min per agent |
+| `llm-v1-budget` / `llm-v1-day` 500M tokens/day, Block | `llm.budgets[]` `per-atespace-daily` (500M) and `per-agent-daily` (100M) |
 | `kagent-a2a-jwt` | route `kagent-a2a`: `a2a`, `jwtAuth`, `authorization` |
 | `mcp-listener-jwt`, `mcp-actor-listener-jwt` | `jwtAuth` on every `mcp-*` route |
 | `mcp-tools-*` (17) | `mcpAuthorization.rules` per route, expressions copied verbatim |
 | `mcp-builder-tools`, `kagent-mcp-tool-authz-canary` | `authorization.rules` on `mcp-builder`, `mcp-github-live` |
 | `gateway-observability` access log | `frontendPolicies.accessLog.otlp`, kagent traffic only |
-| `llm-mac-upstream-auth`, `llm-v1-apikey` | not needed: pods present the `kagent-cluster` key themselves |
+| `llm-mac-upstream-auth`, `llm-v1-apikey` | not needed: agents present their actor token; no shared key exists |
 
 A local rate limit list applies every rule to every request, and `conditional` runs only
-the first match, so a rule is scoped to one key by its bucket key: requests of other keys
-get `uuid()`, a bucket of their own each time. Other keys keep 60 requests/min and
-20M tokens/min.
+the first match, so a rule is scoped by its bucket key: requests it does not mean get `uuid()`, a bucket
+of their own each time. API keys keep 60 requests/min and 20M tokens/min per key.
+
+## Agent identity on the model listener
+
+Agents share ModelConfigs. A ModelConfig holds no key; it asks Agent Substrate for an actor
+token with the audiences `agw-llm` (this listener) and `kagent-agent-info` (kagent's lookup):
+
+```yaml
+spec:
+  actorJwt:
+    audiences: [agw-llm, kagent-agent-info]
+    expirationSeconds: 900
+  openAI:
+    baseUrl: https://host.orb.internal:18790/v1
+```
+
+The gateway verifies the token (`jwtAuth`, `preserveToken: true`), then the native plugin
+`agentid` (`agentgateway/plugins/agentid`, Rust, built for the running image's plugin ABI)
+sends the token to kagent's `kagent.api.v1.AgentIdentityService/ResolveAgentIdentity`
+(gRPC-Web on the controller's NodePort). kagent answers from the session's actor binding,
+so the caller cannot choose the agent and the ModelConfig an author picked does not matter.
+The plugin caches the answer by the SHA-256 of the token until the token expires, sets the
+metadata `agentid.agent` (`<namespace>/<name>`), `agentid.uid` and `agentid.sessionId`, and
+removes `Authorization`. A Substrate token it cannot resolve gets 403. A caller with an API
+key is not looked up.
+
+Authorisation, the per-agent rate limits, the budgets (`config.standardAttributes.agent`)
+and the access log all read `agentid.agent`. Two agents on one ModelConfig are logged,
+limited and budgeted separately; an agent pointed at another agent's ModelConfig is still
+itself. A ModelConfig without `kagent-agent-info` gets 403.
+
+Known limits: an answer stays cached until the token expires (15 minutes at most), so an
+ended session is refused only after that; the plugin ABI is tied to the gateway build, so
+rebuild `plugin.so` (`agentgateway/plugins/agentid/build.sh`) when the image changes.
+
+## TLS on the model port
+
+`:18790` serves TLS itself with a certificate from a local CA (`~/.config/agentgateway/tls`,
+SANs `host.orb.internal`, `localhost`, `127.0.0.1`). Who trusts it and how:
+
+| Client | Trust |
+|---|---|
+| Agents in the cluster | the CA in Agent Substrate's egress gateway config (`atenet-egress`) |
+| `solobot-backend` | `SSL_CERT_DIR` with ConfigMap `model-gateway-ca` |
+| `agent-launcher` and the Claude Code it starts | `GATEWAY_CA` added to Python's roots; `NODE_EXTRA_CA_CERTS` for the child |
+| curl in scripts | `--cacert ~/.config/agentgateway/tls/ca.crt` |
+| Tailscale Serve `:8448` (model-router, other machines) | `tailscale serve --bg --https=8448 https+insecure://127.0.0.1:18790`; clients see the Let's Encrypt certificate as before |
 
 JWKS are files, not URLs. The gateway fetches a JWKS URL while it loads its config, so a
 URL would stop the gateway from starting whenever the cluster is down. `refresh-jwks.sh`

@@ -386,7 +386,21 @@ class Chain(Base):
 
 class GatewayDefaults(Base):
     def test_gateway_default_is_local_proxy(self):
-        self.assertEqual(self.mod.GATEWAY_URL, "http://127.0.0.1:18790")
+        # https when the local listener speaks TLS, http when it still speaks plain HTTP.
+        self.assertIn(self.mod.GATEWAY_URL, ("https://127.0.0.1:18790", "http://127.0.0.1:18790"))
+        self.assertEqual(self.mod.GATEWAY_URL, self.mod.local_gateway_url())
+
+    def test_local_gateway_scheme_follows_the_listener(self):
+        import http.server, threading
+        srv = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.mod.LOCAL_GATEWAY = ("127.0.0.1", srv.server_address[1])
+            self.assertEqual(self.mod.local_gateway_url(), "http://127.0.0.1:%d" % srv.server_address[1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            self.mod.LOCAL_GATEWAY = ("127.0.0.1", 18790)
 
     def test_gateway_env_override(self):
         os.environ["AGENT_LOOP_GATEWAY_URL"] = "http://127.0.0.1:1234/"
@@ -858,7 +872,7 @@ class ClaudePassthrough(Base):
 
     def test_sets_base_url_and_drops_placeholder_credentials(self):
         got = self.run_launcher(extra={"ANTHROPIC_AUTH_TOKEN": "placeholder", "ANTHROPIC_API_KEY": "key"})
-        self.assertEqual(got["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18790")
+        self.assertIn(got["ANTHROPIC_BASE_URL"], ("https://127.0.0.1:18790", "http://127.0.0.1:18790"))
         self.assertIsNone(got["ANTHROPIC_AUTH_TOKEN"])
         self.assertIsNone(got["ANTHROPIC_API_KEY"])
 
@@ -895,7 +909,7 @@ class ClaudePassthrough(Base):
         self.assertEqual(os.readlink(LOOP_LINK), "agent-launcher")
         got = self.run_launcher(script=LOOP_LINK, extra={"ANTHROPIC_AUTH_TOKEN": "placeholder",
                                                          "ANTHROPIC_MODEL": "oauth-tools-low"})
-        self.assertEqual(got["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18790")
+        self.assertIn(got["ANTHROPIC_BASE_URL"], ("https://127.0.0.1:18790", "http://127.0.0.1:18790"))
         self.assertIsNone(got["ANTHROPIC_AUTH_TOKEN"])
         self.assertIsNone(got["ANTHROPIC_MODEL"])
 
