@@ -1320,6 +1320,23 @@ def notify_target(args: argparse.Namespace) -> tuple[str, str]:
     return bot, account
 
 
+def resolve_caller(args: argparse.Namespace) -> str:
+    """--caller, else the notify bot slug, else AGENT_LAUNCHER_CALLER, else
+    "unknown" with a warning. A missing caller never fails the run."""
+    caller = (args.caller or "").strip()
+    if caller:
+        return caller
+    bot = (args.notify_bot or os.environ.get("AGENT_LOOP_NOTIFY_BOT") or "").strip()
+    if _SLUG_RE.fullmatch(bot):
+        return bot
+    caller = os.environ.get("AGENT_LOOP_CALLER", "").strip()
+    if caller:
+        return caller
+    if not os.environ.get(_GUI_CHILD_ENV):  # over SSH the parent has already warned
+        print('agent-launcher: --caller missing; pass --caller "<bot name>"', file=sys.stderr)
+    return "unknown"
+
+
 def start_job(args: argparse.Namespace, prompt: str, workdir: str) -> None:
     global CURRENT_JOB
     bot, account = notify_target(args)
@@ -2715,11 +2732,16 @@ def run_advisor(
 CHEAT_SHEET = """\
 agent-launcher - one front door to claude / codex / opencode, with automatic failover
 
+Always say who is calling: --caller "<bot name>" (recorded with every run).
+Without it the --notify-bot slug is used, then AGENT_LAUNCHER_CALLER, else
+"unknown" with a warning.
+
 Everyday
   agent-launcher                          open interactive mode (same as -i)
   agent-launcher "fix the failing test"   one-shot prompt, prints the answer
   echo "summarise this" | agent-launcher  prompt from stdin
   agent-launcher --workdir ~/code/app "add tests"
+  agent-launcher --caller dr-eggbot "summarise the logs"
 
 Sessions
   agent-launcher sessions                 recent sessions, with resume commands
@@ -3417,7 +3439,10 @@ def _main() -> int:
                     help="interactive mode: skip the tier / client / model picker and launch directly")
     ap.add_argument("--dry-run", action="store_true", help="show the resolved plan and exit")
     ap.add_argument("--timeout", type=int, default=900, help="per-provider inactivity timeout in seconds (resets on output or session progress)")
-    ap.add_argument("--caller", default="unknown", help="bot name recorded in runs.jsonl")
+    ap.add_argument("--caller", metavar="NAME",
+                    help="required: bot name recorded in the job status file and runs.jsonl "
+                    "(default: the --notify-bot slug, then env AGENT_LAUNCHER_CALLER, "
+                    "then 'unknown' with a warning)")
     ap.add_argument("--notify-bot", metavar="SLUG",
                     help="when the job ends, wake this bot through bot-broker (env AGENT_LAUNCHER_NOTIFY_BOT)")
     ap.add_argument("--notify-account", choices=NOTIFY_ACCOUNTS,
@@ -3512,6 +3537,8 @@ def _main() -> int:
         and args.prompt_file is None
     ):
         args.prompt_positional, args.resume = args.resume, ""
+
+    args.caller = resolve_caller(args)
 
     # No prompt anywhere and a human at the keyboard: just open the TUI.
     if (

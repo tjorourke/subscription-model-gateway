@@ -54,7 +54,7 @@ class Base(unittest.TestCase):
                     "AGENT_LOOP_GATEWAY_CONFIG", "AGENT_LOOP_OPENCODE_MODEL",
                     "AGENT_LOOP_NOTIFY_BOT", "AGENT_LOOP_NOTIFY_ACCOUNT", "AGENT_LAUNCHER_NOTIFY_BOT",
                     "AGENT_LAUNCHER_NOTIFY_ACCOUNT", "AGENT_LOOP_JOBS_DIR", "AGENT_LOOP_BROKER_URL",
-                    "AGENT_LOOP_BROKER_TOKENS"):
+                    "AGENT_LOOP_BROKER_TOKENS", "AGENT_LOOP_CALLER", "AGENT_LAUNCHER_CALLER"):
             os.environ.pop(var, None)
         os.environ["AGENT_LOOP_CONFIG"] = os.path.join(tempfile.gettempdir(), "agent-loop-no-such-config.env")
         self.mod = load()
@@ -905,6 +905,70 @@ class ClaudePassthrough(Base):
                                   timeout=30, env={**os.environ, "HOME": self.home})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("agent-launcher", proc.stdout)
+
+
+class Caller(Base):
+    """--caller, then the notify bot, then the env variable, then "unknown"."""
+
+    WARNING = 'agent-launcher: --caller missing; pass --caller "<bot name>"'
+
+    def run_launcher(self, *flags, **extra):
+        stub = os.path.join(self.home, "stub-claude")
+        with open(stub, "w") as fh:
+            fh.write(ENV_DUMP_CLAUDE)
+        os.chmod(stub, 0o755)
+        jobs = os.path.join(self.home, "jobs")
+        shutil.rmtree(jobs, ignore_errors=True)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("AGENT_LOOP_", "AGENT_LAUNCHER_", "ANTHROPIC_", "SSH_"))}
+        env.update({
+            "HOME": self.home,
+            "DUMP": os.path.join(self.home, "dump.json"),
+            "AGENT_LAUNCHER_CONFIG": os.path.join(self.home, "no-such-config.env"),
+            "AGENT_LAUNCHER_BIN_CLAUDE": stub,
+            "AGENT_LAUNCHER_BIN_CODEX": "/nonexistent",
+            "AGENT_LAUNCHER_BIN_OPENCODE": "/nonexistent",
+            "AGENT_LAUNCHER_GATEWAY_URL": "http://127.0.0.1:9",
+            "AGENT_LAUNCHER_JOBS_DIR": jobs,
+            "AGENT_LAUNCHER_BROKER_TOKENS": os.path.join(self.home, "no-tokens"),
+        })
+        env.update(extra)
+        proc = subprocess.run(
+            [sys.executable, LAUNCHER, "--prefer", "claude", "--no-picker", "--quiet",
+             "--workdir", self.home, *flags, "Reply with just OK"],
+            env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        [name] = [n for n in os.listdir(jobs) if n.endswith(".json")]
+        with open(os.path.join(jobs, name)) as fh:
+            job = json.load(fh)
+        with open(os.path.join(self.home, ".local", "state", "agent-loop", "runs.jsonl")) as fh:
+            run = json.loads(fh.read().splitlines()[-1])
+        self.assertEqual(job["caller"], run["caller"])
+        return job["caller"], proc.stderr.count(self.WARNING)
+
+    def test_flag_wins(self):
+        got = self.run_launcher("--caller", "ciera", "--notify-bot", "dr-eggbot",
+                                AGENT_LAUNCHER_CALLER="env-bot")
+        self.assertEqual(got, ("ciera", 0))
+
+    def test_notify_bot_flag_and_env_beat_caller_env(self):
+        got = self.run_launcher("--notify-bot", "dr-eggbot", AGENT_LAUNCHER_CALLER="env-bot")
+        self.assertEqual(got, ("dr-eggbot", 0))
+        got = self.run_launcher(AGENT_LAUNCHER_NOTIFY_BOT="dr-eggbot", AGENT_LAUNCHER_CALLER="env-bot")
+        self.assertEqual(got, ("dr-eggbot", 0))
+
+    def test_caller_env(self):
+        self.assertEqual(self.run_launcher(AGENT_LAUNCHER_CALLER="env-bot"), ("env-bot", 0))
+
+    def test_missing_caller_warns_and_still_runs(self):
+        self.assertEqual(self.run_launcher(), ("unknown", 1))
+        self.assertEqual(self.run_launcher("--caller", " ", "--notify-bot", "Not A Slug"), ("unknown", 1))
+
+    def test_status_does_not_warn(self):
+        proc = subprocess.run([sys.executable, LAUNCHER, "status"], capture_output=True, text=True,
+                              timeout=30, env={**os.environ, "HOME": self.home})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(self.WARNING, proc.stderr)
 
 
 class LauncherConfigPaths(Base):

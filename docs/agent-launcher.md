@@ -45,6 +45,7 @@ This prints the gateway status, the tiers it serves, the failover order, the bin
 | `AGENT_LOOP_OPENCODE_MODEL` | detected | Model passed to `opencode`, as `provider/tier`. Without it the provider is taken from your opencode config, preferring `agentgateway`. |
 | `AGENT_LOOP_CLAUDE_PROFILE` | unset | Claude profile to try first. Same values as `--claude-profile`. |
 | `AGENT_LOOP_ANTHROPIC_BASE_URL` | `http://127.0.0.1:18790` | `ANTHROPIC_BASE_URL` for claude launches. Empty leaves the environment unchanged. |
+| `AGENT_LOOP_CALLER` | unset | Caller name used when neither `--caller` nor a notify bot is given. |
 
 Other optional variables: `AGENT_LOOP_CONFIG` (path of the config file), `AGENT_LOOP_GATEWAY_CONFIG` (a gateway config file to read tier names from when the gateway is down), `AGENT_LOOP_TIERS` (comma-separated tier list), `AGENT_LOOP_OTLP_ENDPOINT` (or the standard `OTEL_EXPORTER_OTLP_*` variables, for advisor traces) and `AGENT_LOOP_NOTIFY_URL` (webhook for `--plan-preview`; nothing is posted unless it is set).
 
@@ -164,6 +165,8 @@ Every prompt run (one-shot or `--advisor`, not interactive or `--dry-run`) is a 
 
 - `<job_id>.json`: `job_id`, `caller`, `bot`, `account`, `prompt` (first 200 characters), `cwd`, `started_at`, `ended_at`, `state` (`running`, `done` or `failed`), `exit_code`, `duration_seconds`, `pid`, `status_path`, `log_path`, `log_tail` (last 20 lines), and `notify` / `notify_error` when a notice was asked for.
 - `<job_id>.log`: progress lines and CLI output.
+
+Pass `--caller "<bot name>"` on every run. It is recorded in the job status file, `runs.jsonl` and the finish notice. If it is missing, the `--notify-bot` slug (flag or `AGENT_LAUNCHER_NOTIFY_BOT`) is used, then `AGENT_LAUNCHER_CALLER`. With none of these, agent-launcher warns on stderr, records `unknown` and still runs. A caller of `ciera` or `ciera-*`, however it is set, tries the work Claude account first. `status`, `sessions`, `tiers` and `help` do not need a caller.
 
 ```sh
 agent-launcher status                                  # recent jobs
