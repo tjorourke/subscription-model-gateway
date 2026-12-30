@@ -178,6 +178,19 @@ When the job ends, including on SIGTERM, SIGINT or SIGHUP, a detached process se
 
 The broker posts this to the account's Broker Router: `event` `job.created`, `job_id` (the broker's), `from_account`, `to_account`, `target_bot`, `untrusted_origin`, and `data` with `subject` (`launcher job done|failed: <title>`), `body`, `reply_to_bot` and `metadata`. `data.metadata.kind` is `launcher_notice`; `metadata` also carries `launcher_job_id`, `state`, `exit_code`, `duration_seconds`, `caller`, `status_path` and `log_path`. The classification is `public`. Known token and key shapes are redacted from the notice and the job files, but that is a filter, not a guarantee.
 
+## Waiting on another job
+
+Do not ask the model inside a launcher job to wait, poll or sleep for another job, a deploy or CI. The per-provider inactivity timeout (`--timeout`, default 900s) resets only on output or session progress, so a model waiting quietly is treated as stuck after 900s and the job fails over to the next provider or Claude profile.
+
+Do the wait in a shell script and start the launcher when the dependency has finished:
+
+```bash
+while agent-launcher status <other_job_id> | grep -q '"state": "running"'; do sleep 30; done
+agent-launcher --prefer claude --no-picker --prompt-file /tmp/next-prompt.txt
+```
+
+Split work with a wait in the middle into two jobs, and start the second from a wait script like this. For a long command that is silent by design, such as a big build, print progress or pass a larger `--timeout`.
+
 ## Running the tests
 
 ```sh
