@@ -151,3 +151,40 @@ GATEWAY_URL="https://<gateway-host>:8448" python3 scripts/verify-native-cli.py -
 ```
 
 The verifier was written for the earlier gateway-owned account setup. Its checks for account pins and the router tier header describe that setup, so treat its `--live` result as a guide and check the gateway logs as well.
+
+## Optional: client API keys in `x-agw-api-key` or `Authorization: Bearer`
+
+The config in this repository has no client authentication. A deployment that adds an `llm.policies.apiKey` policy to its runtime config can accept the gateway key in either header with the block below. It was checked with `agentgateway --validate-only` on Solo Enterprise for agentgateway 2026.12.2.
+
+```yaml
+llm:
+  policies:
+    apiKey:
+      mode: strict
+      # x-agw-api-key first, then "Authorization: Bearer <key>" when that header is
+      # absent. Claude Code keeps Authorization for its own login, so it must send
+      # the gateway key in x-agw-api-key.
+      location:
+        expression: 'default(request.headers.raw()["x-agw-api-key"][0], request.headers.raw()["authorization"][0].stripPrefix("Bearer "))'
+      keys:
+        - keyHash: "sha256:<hex>"
+          metadata:
+            name: <client-name>
+    # An expression location does not remove the credential from the request, so
+    # remove whichever header carried the gateway key before it goes upstream.
+    transformations:
+      conditional:
+        - condition: '!("x-agw-api-key" in request.headers)'
+          request:
+            remove:
+              - authorization
+        - request:
+            remove:
+              - x-agw-api-key
+```
+
+- `location` takes one source (`header`, `queryParameter`, `cookie` or `expression`), so two headers need the CEL `expression` form. See `AuthorizationLocation` in the [config schema](https://docs.solo.io/agentgateway/standalone/latest/reference/configuration/config.json) and the [CEL functions](https://docs.solo.io/agentgateway/standalone/latest/reference/cel/variables/).
+- With `location.header` the gateway removes the key header itself. With `location.expression` it does not, and without the `transformations` block the gateway key is forwarded to the model provider.
+- When `x-agw-api-key` is present it is the only key checked: a wrong value there is a 401 even if `Authorization` holds a valid key.
+- A client that sends the gateway key as Bearer has no `Authorization` left for the provider, so it cannot use the passthrough models (`claude-*`, `anthropic-oauth-*`).
+- agentgateway reloads the file when it is saved. Check `configReload` at `/api/runtime` on the admin port ([Update your configuration](https://docs.solo.io/agentgateway/standalone/latest/documentation/setup/update/)).
