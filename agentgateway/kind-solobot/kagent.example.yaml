@@ -95,6 +95,8 @@ llm:
       config:
         lookupUrl: http://solobot-worker:31083   # kagent controller, NodePort (standalone-access.yaml)
         issuer: https://idp.ate-system.svc
+        # A resolved agent is asked for again after this long: a deleted agent's token stops within it.
+        cacheMaxSeconds: 60
     # A caller is a named API key or an Agent Substrate actor. Both checks are permissive so that
     # either credential can sit in Authorization; one must have succeeded.
     requireAuthentication:

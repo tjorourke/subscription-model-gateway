@@ -72,8 +72,8 @@ and the access log all read `agentid.agent`. Two agents on one ModelConfig are l
 limited and budgeted separately; an agent pointed at another agent's ModelConfig is still
 itself. A ModelConfig without `kagent-agent-info` gets 403.
 
-Known limits: an answer stays cached until the token expires (15 minutes at most), so an
-ended session is refused only after that; the plugin ABI is tied to the gateway build, so
+Known limits: an answer stays cached for `cacheMaxSeconds` (60 here; without it, until the
+token expires, 15 minutes at most), so a deleted agent is refused only after that; the plugin ABI is tied to the gateway build, so
 rebuild `plugin.so` (`agentgateway/plugins/agentid/build.sh`) when the image changes.
 
 ## TLS on the model port
