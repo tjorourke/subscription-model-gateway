@@ -171,8 +171,15 @@ LOCAL_GATEWAY = ("127.0.0.1", 18790)
 
 
 def gateway_ssl_context() -> ssl.SSLContext:
-    """Default trust roots plus the gateway's local CA, when that file exists."""
+    """Default trust roots plus the gateway's local CA, when that file exists.
+
+    Python 3.13 and later turn on VERIFY_X509_STRICT, which refuses a leaf
+    without an Authority Key Identifier ("Missing Authority Key Identifier").
+    Certificates issued by hand with `openssl x509 -req` often lack it, and the
+    gateway then read as DOWN and the opencode step was skipped. The chain and
+    the host name are still verified; only the RFC 5280 strictness is dropped."""
     ctx = ssl.create_default_context()
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     try:
         if os.path.isfile(GATEWAY_CA):
             ctx.load_verify_locations(GATEWAY_CA)

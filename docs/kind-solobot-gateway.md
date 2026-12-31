@@ -89,6 +89,27 @@ SANs `host.orb.internal`, `localhost`, `127.0.0.1`). Who trusts it and how:
 | curl in scripts | `--cacert ~/.config/agentgateway/tls/ca.crt` |
 | Tailscale Serve `:8448` (model-router, other machines) | `tailscale serve --bg --https=8448 https+insecure://127.0.0.1:18790`; clients see the Let's Encrypt certificate as before |
 
+The leaf must carry Subject and Authority Key Identifiers. Python 3.13 and later verify
+strictly and refuse a leaf without them (`Missing Authority Key Identifier`), which made
+agent-launcher report the gateway as down and skip its opencode step. Issue it with an
+extension file and write it over `gateway.crt` in place; the gateway reloads the file itself:
+
+```bash
+cd ~/.config/agentgateway/tls
+printf '%s\n' 'subjectAltName = DNS:host.orb.internal, DNS:localhost, IP:127.0.0.1' \
+  'basicConstraints = CA:FALSE' 'keyUsage = critical, digitalSignature' \
+  'extendedKeyUsage = serverAuth' 'subjectKeyIdentifier = hash' \
+  'authorityKeyIdentifier = keyid:always' > /tmp/leaf.cnf
+openssl req -new -key gateway.key -subj "/CN=host.orb.internal" -out /tmp/leaf.csr
+openssl x509 -req -in /tmp/leaf.csr -CA ca.crt -CAkey ca.key -CAserial ca.srl -days 825 \
+  -sha256 -extfile /tmp/leaf.cnf -out /tmp/leaf.crt
+openssl verify -x509_strict -CAfile ca.crt /tmp/leaf.crt && cat /tmp/leaf.crt > gateway.crt
+```
+
+opencode reaches the gateway through `:8448` and needs the gateway key itself when it is run
+without agent-launcher: `"apiKey": "{file:~/.config/agentgateway/api-key}"` in the provider
+options of `~/.config/opencode/opencode.json`.
+
 JWKS are files, not URLs. The gateway fetches a JWKS URL while it loads its config, so a
 URL would stop the gateway from starting whenever the cluster is down. `refresh-jwks.sh`
 fetches both documents again and touches the live config only when one changed. The
