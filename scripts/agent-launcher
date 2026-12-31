@@ -278,9 +278,15 @@ BIN_CANDIDATES = {
 }
 
 # Patterns that mean "this provider cannot serve the request, try the next one".
-# Applied to stderr always; the stdout list leaves out bare status codes so that
-# ordinary model output containing a number is not mistaken for an error.
+# The stderr list is applied only to the CLI's own error lines (see
+# cli_error_lines), never to the whole stream: codex and opencode echo tool
+# output and file contents on stderr, and a source file that mentions
+# `localRateLimit` is not a rate limit. The stdout list leaves out bare status
+# codes so that ordinary model output containing a number is not mistaken for
+# an error, and is applied only to a short final answer.
 _FAILOVER_PHRASES = [
+    r"you['\u2019]?ve hit your [^\n]{0,30}limit",
+    r"claude (?:ai )?usage limit",
     r"rate[ _-]?limit",
     r"too many requests",
     r"\bquota\b",
@@ -309,7 +315,7 @@ _FAILOVER_PHRASES = [
 _FAILOVER_CODES = [r"\b(?:429|401|403|502|503|504)\b"]
 
 _STDOUT_ERROR_PHRASES = [
-    r"you'?ve hit your [^\n]{0,30}limit",
+    r"you['\u2019]?ve hit your [^\n]{0,30}limit",
     r"rate[ _-]?limit(?:ed| exceeded|_error)",
     r"too many requests",
     r"quota exceeded",
@@ -331,6 +337,50 @@ _STDOUT_ERROR_PHRASES = [
 
 STDERR_RE = re.compile("|".join(_FAILOVER_PHRASES + _FAILOVER_CODES), re.I)
 STDOUT_RE = re.compile("|".join(_STDOUT_ERROR_PHRASES), re.I)
+# What may open an unlabelled error line: a phrase, or a status code followed
+# by its reason. A bare number may not: `grep -n` output starts "429:".
+_LINE_START_RE = re.compile(
+    "|".join(_FAILOVER_PHRASES)
+    + r"|(?:429|401|403|502|503|504) (?:too many|unauthori[sz]ed|forbidden|bad gateway|service unavailable|gateway time)",
+    re.I,
+)
+
+# What a CLI's own error line looks like: it starts in column 0 with an error
+# label. codex prints "ERROR: You've hit your usage limit...", claude prints
+# "API Error: 429 ...", opencode prints "Error: ..." or "AI_APICallError: ...".
+_CLI_ERROR_PREFIX_RE = re.compile(r"(?:API Error\b|[A-Za-z_]*Error:|ERROR:|error:|fatal:)")
+# Leading decoration a CLI may put before a bare message ("! Rate limit ...").
+_LINE_LEAD_RE = re.compile(r"(?:[^\w\s]{1,2} ?)?")
+
+
+def cli_error_lines(text: str) -> list[str]:
+    """The lines of a CLI's stderr that are the CLI itself reporting a failure.
+
+    A line counts when it starts with an error label (ERROR:, Error:,
+    API Error, fatal:) or when it starts with a failover phrase itself
+    ("You've hit your limit ...", "Rate limit exceeded", "429 Too Many
+    Requests"). Everything else is treated as tool output, file content or the
+    echoed prompt, where the same words mean nothing: indented lines, code,
+    JSON keys, `grep -n` output that starts with a number, and any mention
+    part way through a line."""
+    found = []
+    for line in text.splitlines():
+        if _CLI_ERROR_PREFIX_RE.match(line):
+            found.append(line)
+            continue
+        if _LINE_START_RE.match(line, _LINE_LEAD_RE.match(line).end()):
+            found.append(line)
+    return found
+
+
+def stderr_failover_match(stderr: str) -> str | None:
+    """The matched phrase when one of the CLI's own error lines names a
+    quota / rate limit / auth failure, else None."""
+    for line in cli_error_lines(stderr):
+        m = STDERR_RE.search(line)
+        if m:
+            return m.group(0)
+    return None
 
 # How much rolling handoff to keep, and how much to inject on a cross-provider
 # resume. Small enough that a handoff never dominates the next prompt.
@@ -366,6 +416,28 @@ def resolve_bin(provider: str) -> str | None:
             found = shutil.which(cand)
             if found:
                 return found
+    return None
+
+
+# `codex exec` and `codex exec resume` both take this flag (checked against
+# codex-cli 0.174.0): no sandbox, no approval prompts.
+CODEX_FULL_ACCESS_FLAG = "--dangerously-bypass-approvals-and-sandbox"
+CODEX_SANDBOX_MODES = ("read-only", "workspace-write")
+
+
+def codex_sandbox_mode() -> str | None:
+    """None = full access (the default). AGENT_LAUNCHER_CODEX_SANDBOX (or the
+    AGENT_LOOP_ alias, which is what the config file fills in) set to
+    read-only or workspace-write puts codex back in that sandbox."""
+    raw = (os.environ.get("AGENT_LOOP_CODEX_SANDBOX") or "").strip().lower()
+    if raw in CODEX_SANDBOX_MODES:
+        return raw
+    if raw not in ("", "none", "off", "danger-full-access"):
+        print(
+            f"agent-launcher: warning: AGENT_LAUNCHER_CODEX_SANDBOX={raw!r} is not one of "
+            f"{', '.join(CODEX_SANDBOX_MODES)}; codex runs with full access",
+            file=sys.stderr,
+        )
     return None
 
 
@@ -1699,26 +1771,32 @@ def build_argv(
         return argv
     if provider == "codex":
         effort = ["-c", f"model_reasoning_effort={codex_effort_for_tier(tier)}"]
+        sandboxed = codex_sandbox_mode()
         if resume_native and native_id:
             # codex cannot be told a session id up front, so resume goes by the
             # UUID parsed out of an earlier run's header. `codex exec resume`
-            # takes neither --sandbox nor --full-auto: it inherits the thread's
-            # sandbox, and only needs approvals turned off so it does not stop
-            # to ask a human it has no way of reaching.
+            # takes neither --sandbox nor --full-auto: without the bypass flag
+            # it inherits the thread's sandbox, and only needs approvals turned
+            # off so it does not stop to ask a human it has no way of reaching.
             return [
                 binary, "exec", "resume", native_id,
                 *effort,
-                "-c", 'approval_policy="never"',
+                *(["-c", 'approval_policy="never"'] if sandboxed else [CODEX_FULL_ACCESS_FLAG]),
                 "--skip-git-repo-check",
                 prompt,
             ]
         argv = [binary, "exec"]
-        if codex_full_auto:
+        if not sandboxed:
+            # Default: no sandbox and no approval prompts. Launcher jobs bind
+            # loopback ports, talk to docker and the kube API and push to git,
+            # all of which the workspace-write sandbox denies, and nobody is
+            # there to approve an escalation.
+            argv.append(CODEX_FULL_ACCESS_FLAG)
+        elif sandboxed == "workspace-write" and codex_full_auto:
             argv.append("--full-auto")
         else:
-            # This codex build has no --full-auto; workspace-write is the same
-            # policy and `codex exec` never prompts.
-            argv += ["--sandbox", "workspace-write"]
+            # `codex exec` has nobody to ask, so approvals are off here too.
+            argv += ["--sandbox", sandboxed, "-c", 'approval_policy="never"']
         argv += effort
         argv += ["--skip-git-repo-check", prompt]
         return argv
@@ -1943,12 +2021,15 @@ def classify(result: dict, timeout: int) -> tuple[bool, str]:
     if result["timed_out"]:
         return False, f"idle timeout after {timeout}s with no output/progress"
     if result["exit_code"] != 0:
-        tail = (result["stderr"] or result["stdout"]).strip().splitlines()
-        hint = tail[-1][:160] if tail else ""
+        # Prefer the CLI's own error line as the hint; the last line of a
+        # codex run is its token count, which says nothing.
+        own = cli_error_lines(result["stderr"]) or cli_error_lines(result["stdout"])
+        tail = own or (result["stderr"] or result["stdout"]).strip().splitlines()
+        hint = tail[-1].strip()[:160] if tail else ""
         return False, f"exit code {result['exit_code']}" + (f": {hint}" if hint else "")
-    m = STDERR_RE.search(result["stderr"])
-    if m:
-        return False, f"error pattern in stderr: {m.group(0)[:80]!r}"
+    matched = stderr_failover_match(result["stderr"])
+    if matched:
+        return False, f"error pattern in stderr: {matched[:80]!r}"
     out = result["stdout"].strip()
     if len(out) <= 600 and len(out.splitlines()) <= 8:
         m = STDOUT_RE.search(out)
@@ -2829,6 +2910,9 @@ Tiers & Providers
   agent-launcher tiers                    gateway status, tiers, failover order (also: headroom)
   agent-launcher --tier high "review"     pick a tier (see: agent-launcher tiers)
   agent-launcher --prefer codex "refactor"  try codex first
+  codex runs with full access: no sandbox, no approval prompts
+  (--dangerously-bypass-approvals-and-sandbox). To sandbox it again:
+  AGENT_LAUNCHER_CODEX_SANDBOX=workspace-write (or read-only)
   agent-launcher --profile work "deploy"  work order: claude -> opencode -> codex
   agent-launcher --claude-profile work "x"  try the Claude profile "work" first (any label or ~/.claude-<suffix>; default: most headroom)
   agent-launcher -i --no-picker           interactive mode without the tier / client / model picker

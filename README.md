@@ -76,7 +76,7 @@ If Codex also fails, the remaining targets are Vertex AI and OpenRouter when con
 
 `scripts/agent-launcher` runs one prompt through `claude`, `codex` or `opencode` and moves to the next one when a CLI hits a quota or rate limit, has expired auth, is missing, exits non-zero or times out. The `claude` step expands to one step per signed-in Claude profile, most headroom first. `scripts/agent-loop` is a symlink to it, so older commands keep working.
 
-For every claude launch, agent-launcher sets `ANTHROPIC_BASE_URL` to the gateway and removes `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY`, so Claude Code sends its own subscription login through the gateway. It also removes old `oauth-tools-*` model pins. Settings live in `~/.config/agent-launcher/config.env`, falling back to `~/.config/agent-loop/config.env`, and `AGENT_LAUNCHER_*` variables are read before the older `AGENT_LOOP_*` names. See [agent-launcher](docs/agent-launcher.md).
+For every claude launch, agent-launcher sets `ANTHROPIC_BASE_URL` to the gateway and removes `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY`, so Claude Code sends its own subscription login through the gateway. It also removes old `oauth-tools-*` model pins. Settings live in `~/.config/agent-launcher/config.env`, falling back to `~/.config/agent-loop/config.env`, and `AGENT_LAUNCHER_*` variables are read before the older `AGENT_LOOP_*` names. Codex steps run with full access (no sandbox, no approval prompts); set `AGENT_LAUNCHER_CODEX_SANDBOX=workspace-write` to sandbox them again. See [agent-launcher](docs/agent-launcher.md).
 
 ## Solo Enterprise for agentgateway
 
