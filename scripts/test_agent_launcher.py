@@ -386,7 +386,21 @@ class Chain(Base):
 
 class GatewayDefaults(Base):
     def test_gateway_default_is_local_proxy(self):
-        self.assertEqual(self.mod.GATEWAY_URL, "http://127.0.0.1:18790")
+        # https when the local listener speaks TLS, http when it still speaks plain HTTP.
+        self.assertIn(self.mod.GATEWAY_URL, ("https://127.0.0.1:18790", "http://127.0.0.1:18790"))
+        self.assertEqual(self.mod.GATEWAY_URL, self.mod.local_gateway_url())
+
+    def test_local_gateway_scheme_follows_the_listener(self):
+        import http.server, threading
+        srv = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.mod.LOCAL_GATEWAY = ("127.0.0.1", srv.server_address[1])
+            self.assertEqual(self.mod.local_gateway_url(), "http://127.0.0.1:%d" % srv.server_address[1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            self.mod.LOCAL_GATEWAY = ("127.0.0.1", 18790)
 
     def test_gateway_env_override(self):
         os.environ["AGENT_LOOP_GATEWAY_URL"] = "http://127.0.0.1:1234/"
@@ -858,7 +872,7 @@ class ClaudePassthrough(Base):
 
     def test_sets_base_url_and_drops_placeholder_credentials(self):
         got = self.run_launcher(extra={"ANTHROPIC_AUTH_TOKEN": "placeholder", "ANTHROPIC_API_KEY": "key"})
-        self.assertEqual(got["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18790")
+        self.assertIn(got["ANTHROPIC_BASE_URL"], ("https://127.0.0.1:18790", "http://127.0.0.1:18790"))
         self.assertIsNone(got["ANTHROPIC_AUTH_TOKEN"])
         self.assertIsNone(got["ANTHROPIC_API_KEY"])
 
@@ -895,7 +909,7 @@ class ClaudePassthrough(Base):
         self.assertEqual(os.readlink(LOOP_LINK), "agent-launcher")
         got = self.run_launcher(script=LOOP_LINK, extra={"ANTHROPIC_AUTH_TOKEN": "placeholder",
                                                          "ANTHROPIC_MODEL": "oauth-tools-low"})
-        self.assertEqual(got["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18790")
+        self.assertIn(got["ANTHROPIC_BASE_URL"], ("https://127.0.0.1:18790", "http://127.0.0.1:18790"))
         self.assertIsNone(got["ANTHROPIC_AUTH_TOKEN"])
         self.assertIsNone(got["ANTHROPIC_MODEL"])
 
@@ -1134,6 +1148,174 @@ class Jobs(Base):
             self.assertEqual((rec["state"], rec["exit_code"]), ("failed", 128 + sig))
             with self.assertRaises(ProcessLookupError):
                 os.kill(child, 0)
+
+
+class FailureDetection(Base):
+    """classify() reads only the CLI's own error lines, never tool or file output.
+
+    The stderr excerpts are taken from two real job logs:
+    alj-20261230-220845-183cc3 (codex finished and committed, but was failed
+    over on 'RateLimit' found in file content it echoed) and
+    alj-20261231-001510-c09a8d (codex really did hit its usage limit)."""
+
+    # Lines codex echoed while reading and editing files; none is an error.
+    ECHOED = "\n".join([
+        "OpenAI Codex v0.174.0",
+        "--------",
+        "approval: on-request",
+        "sandbox: workspace-write [workdir, /tmp, $TMPDIR]",
+        "--------",
+        "- Step 0 rig (own ports): `agentid.*` metadata works in authorisation, `localRateLimit` key, `standardAttributes` budget and access log.",
+        "    `spec.traffic.entRateLimit`, `spec.traffic.entWAF`",
+        "\tRateLimits    []AGWRateRule `json:\"rateLimits\"`",
+        "\t\t\t\t} `json:\"localRateLimit\"`",
+        "\t\"localRateLimit\": \"Rate limit\", \"remoteRateLimit\": \"Rate limit\", \"enterpriseBudget\": \"Budget\", \"promptGuard\": \"Prompt guard\",",
+        "\t\"JwtAuth\": {\"JWT\"}, \"APIKeyAuth\": {\"API key\"}, \"Guardrail\": {\"Prompt guard\"}, \"RateLimit\": {\"Rate limit\", \"Budget\"},",
+        "server/goodbad_test.go:220:\t\t\"reason\": \"RateLimit\", \"agentgateway.keyName\": \"kagent-cluster\", \"span.id\": \"abc\"}",
+        "\tif v := verdictFor(map[string]string{\"reason\": \"RateLimit\", \"http.status\": \"429\"}); v != VerdictBlock {",
+        "  const REFUSALS = new Set(['JwtAuth', 'APIKeyAuth', 'Guardrail', 'RateLimit', 'Authorization', 'ExtAuth', 'BudgetExceeded', 'CSRF', 'Budget']);",
+        "- **Detectors:** I fixed false or missed results for gateway bypass, external traffic, rate limits and credential names.",
+        "Automatic approval review rejected each retry with \u201capproval request failed\u201d. I stopped those steps as instructed.",
+        "tokens used",
+        "496,402",
+    ]) + "\n"
+
+    # The end of the run that really ran out of quota (exit code 1).
+    USAGE_LIMIT = "\n".join([
+        "hook: PostToolUse",
+        "hook: PostToolUse Completed",
+        "ERROR: You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:12 AM.",
+        "ERROR: You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:12 AM.",
+        "tokens used",
+        "175,988",
+    ]) + "\n"
+
+    @staticmethod
+    def result(stderr="", stdout="All done, committed.", code=0, timed_out=False):
+        return {"stdout": stdout, "stderr": stderr, "exit_code": code, "timed_out": timed_out, "duration_ms": 1}
+
+    def test_old_pattern_did_match_the_echoed_file_content(self):
+        # Guards the fixture: this is the text that caused the false failover.
+        self.assertIsNotNone(self.mod.STDERR_RE.search(self.ECHOED))
+
+    def test_echoed_file_content_is_not_a_failure(self):
+        self.assertEqual(self.mod.cli_error_lines(self.ECHOED), [])
+        self.assertEqual(self.mod.classify(self.result(self.ECHOED), 900), (True, "ok"))
+
+    def test_real_codex_usage_limit_fails_over_and_names_the_error(self):
+        ok, reason = self.mod.classify(self.result(self.ECHOED + self.USAGE_LIMIT, stdout="", code=1), 900)
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("exit code 1: ERROR: You\u2019ve hit your usage limit"), reason)
+
+    def test_codex_usage_limit_line_fails_over_even_with_exit_zero(self):
+        ok, reason = self.mod.classify(self.result(self.ECHOED + self.USAGE_LIMIT), 900)
+        self.assertFalse(ok)
+        self.assertIn("error pattern in stderr", reason)
+        self.assertIn("hit your usage limit", reason)
+
+    def test_cli_error_lines_from_each_provider_fail_over(self):
+        for line in [
+            "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}",
+            "API Error: Repeated 529 Overloaded errors",
+            "You've hit your monthly spend limit \u00b7 raise it at clau.de/usage-credits",
+            "Claude AI usage limit reached|1767225600",
+            "Credit balance is too low",
+            "Invalid API key \u00b7 Please run /login",
+            "Error: 429 Too Many Requests",
+            "AI_APICallError: Rate limit exceeded",
+            "error: unexpected status 401 Unauthorized",
+            "429 Too Many Requests",
+            "! Rate limit exceeded, try again later",
+            "ERROR: stream error: exceeded retry limit, last status: 429 Too Many Requests",
+            "grok_relogin_required",
+        ]:
+            ok, reason = self.mod.classify(self.result("some progress\n" + line + "\n"), 900)
+            self.assertFalse(ok, line)
+            self.assertIn("error pattern in stderr", reason, line)
+
+    def test_tool_and_file_output_never_fails_over(self):
+        for line in [
+            "    ERROR: rate limit exceeded",                       # indented tool output
+            "\tError: 429 Too Many Requests",
+            "server/x.go:12: return errors.New(\"rate limit exceeded\")",
+            "+ r\"usage limit reached\",",                           # a diff of this very file
+            "HTTP/1.1 429 Too Many Requests",
+            "429:    const text = async u => (await fetch(u)).text();",   # grep -n output, from the real log
+            "504:### Agent identity",
+            "401:  async function pollDemo() {",
+            "503 lines changed",
+            "ok   rate limit test passed (quota 5, 403 forbidden as expected)",
+            "ERROR: build failed: missing semicolon",               # an error line, but not a limit
+            "Error: listen tcp 127.0.0.1:8080: bind: operation not permitted",
+            "I checked the token expired path and the unauthorized branch.",
+        ]:
+            self.assertEqual(self.mod.classify(self.result(line + "\n"), 900), (True, "ok"), line)
+
+    def test_claude_limit_message_on_stdout_still_fails_over(self):
+        for out in [
+            "You've hit your limit \u00b7 resets 11:20pm (Europe/London)",
+            "You\u2019ve hit your usage limit. Try again at 3:12 AM.",
+            "Claude AI usage limit reached|1767225600",
+            "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}",
+            "Invalid API key \u00b7 Please run /login",
+        ]:
+            ok, reason = self.mod.classify(self.result(stdout=out), 900)
+            self.assertFalse(ok, out)
+            self.assertIn("error pattern in stdout", reason, out)
+
+    def test_exit_code_timeout_and_empty_output_still_fail_over(self):
+        ok, reason = self.mod.classify(self.result(timed_out=True, code=-15), 900)
+        self.assertEqual((ok, reason), (False, "idle timeout after 900s with no output/progress"))
+        ok, reason = self.mod.classify(self.result("boom\n", code=2), 900)
+        self.assertEqual((ok, reason), (False, "exit code 2: boom"))
+        self.assertEqual(self.mod.classify(self.result(stdout="  \n"), 900), (False, "empty output"))
+
+
+class CodexAccess(Base):
+    """codex one-shot runs get no sandbox and no approval prompts by default."""
+
+    FLAG = "--dangerously-bypass-approvals-and-sandbox"
+
+    def setUp(self):
+        super().setUp()
+        self._saved = os.environ.pop("AGENT_LOOP_CODEX_SANDBOX", None)
+
+    def tearDown(self):
+        os.environ.pop("AGENT_LOOP_CODEX_SANDBOX", None)
+        if self._saved is not None:
+            os.environ["AGENT_LOOP_CODEX_SANDBOX"] = self._saved
+        super().tearDown()
+
+    def test_default_is_full_access(self):
+        for full_auto in (True, False):
+            argv = self.mod.build_argv("codex", "/c", "hi", full_auto, tier="medium")
+            self.assertEqual(argv[:3], ["/c", "exec", self.FLAG])
+            self.assertNotIn("--sandbox", argv)
+            self.assertNotIn("--full-auto", argv)
+            self.assertEqual(argv[-2:], ["--skip-git-repo-check", "hi"])
+
+    def test_resume_is_full_access_too(self):
+        argv = self.mod.build_argv("codex", "/c", "hi", True, tier="medium", native_id="abc", resume_native=True)
+        self.assertEqual(argv[:4], ["/c", "exec", "resume", "abc"])
+        self.assertIn(self.FLAG, argv)
+        self.assertNotIn('approval_policy="never"', argv)
+
+    def test_sandbox_can_be_turned_back_on(self):
+        os.environ["AGENT_LOOP_CODEX_SANDBOX"] = "workspace-write"
+        b = self.mod.build_argv
+        self.assertIn("--full-auto", b("codex", "/c", "hi", True))
+        argv = b("codex", "/c", "hi", False)
+        self.assertEqual(argv[2:6], ["--sandbox", "workspace-write", "-c", 'approval_policy="never"'])
+        os.environ["AGENT_LOOP_CODEX_SANDBOX"] = "read-only"
+        argv = b("codex", "/c", "hi", True)
+        self.assertEqual(argv[2:4], ["--sandbox", "read-only"])
+        for argv in (b("codex", "/c", "hi", True), b("codex", "/c", "hi", True, native_id="abc", resume_native=True)):
+            self.assertNotIn(self.FLAG, argv)
+            self.assertIn('approval_policy="never"', argv)
+
+    def test_unknown_value_keeps_full_access(self):
+        os.environ["AGENT_LOOP_CODEX_SANDBOX"] = "none"
+        self.assertIn(self.FLAG, self.mod.build_argv("codex", "/c", "hi", True))
 
 
 if __name__ == "__main__":

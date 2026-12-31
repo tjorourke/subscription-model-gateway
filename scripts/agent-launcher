@@ -49,6 +49,7 @@ import glob
 import hashlib
 import json
 import os
+import ssl
 import re
 import secrets
 import shutil
@@ -157,8 +158,67 @@ LAST_SESSION = os.path.join(STATE_DIR, "last-session")
 # agentgateway OpenAI-compatible proxy (/v1 is appended). The default is the
 # local gateway; point AGENT_LOOP_GATEWAY_URL at another host (for example a
 # Tailscale Serve URL) to use a remote one. No key is needed or stored here.
-GATEWAY_URL = os.environ.get(
-    "AGENT_LOOP_GATEWAY_URL", "http://127.0.0.1:18790"
+#
+# The local listener serves TLS with a certificate from the gateway's own CA
+# (~/.config/agentgateway/tls/ca.crt, AGENT_LOOP_GATEWAY_CA to change it). The
+# CA is added to the default trust roots for calls made here and handed to a
+# claude child as NODE_EXTRA_CA_CERTS. A listener that still speaks plain HTTP
+# is detected and used as such, so the same launcher works on both.
+GATEWAY_CA = os.environ.get(
+    "AGENT_LOOP_GATEWAY_CA", os.path.expanduser("~/.config/agentgateway/tls/ca.crt")
+)
+LOCAL_GATEWAY = ("127.0.0.1", 18790)
+
+
+def gateway_ssl_context() -> ssl.SSLContext:
+    """Default trust roots plus the gateway's local CA, when that file exists.
+
+    Python 3.13 and later turn on VERIFY_X509_STRICT, which refuses a leaf
+    without an Authority Key Identifier ("Missing Authority Key Identifier").
+    Certificates issued by hand with `openssl x509 -req` often lack it, and the
+    gateway then read as DOWN and the opencode step was skipped. The chain and
+    the host name are still verified; only the RFC 5280 strictness is dropped."""
+    ctx = ssl.create_default_context()
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+    try:
+        if os.path.isfile(GATEWAY_CA):
+            ctx.load_verify_locations(GATEWAY_CA)
+    except (ssl.SSLError, OSError):
+        pass
+    return ctx
+
+
+def local_gateway_url(probe_timeout: float = 1.5) -> str:
+    """https://127.0.0.1:18790 when the local listener speaks TLS, else http."""
+    host, port = LOCAL_GATEWAY
+    try:
+        with socket.create_connection((host, port), timeout=probe_timeout) as raw:
+            raw.settimeout(probe_timeout)
+            with gateway_ssl_context().wrap_socket(raw, server_hostname=host):
+                pass
+        return f"https://{host}:{port}"
+    except ssl.SSLCertVerificationError:
+        # TLS, but not trusted: stay on https so that the failure is visible.
+        return f"https://{host}:{port}"
+    except ssl.SSLError:
+        return f"http://{host}:{port}"
+    except OSError:
+        # Not reachable now. TLS is the normal state once the CA file exists.
+        return f"{'https' if os.path.isfile(GATEWAY_CA) else 'http'}://{host}:{port}"
+
+
+_LOCAL_GATEWAY_URL = None
+
+
+def _local_gateway_default() -> str:
+    global _LOCAL_GATEWAY_URL
+    if _LOCAL_GATEWAY_URL is None:
+        _LOCAL_GATEWAY_URL = local_gateway_url()
+    return _LOCAL_GATEWAY_URL
+
+
+GATEWAY_URL = (
+    os.environ.get("AGENT_LOOP_GATEWAY_URL") or _local_gateway_default()
 ).rstrip("/")
 # agentgateway virtual model (tier) that opencode should request. The provider
 # name differs per machine, so when AGENT_LOOP_OPENCODE_MODEL is unset the
@@ -218,9 +278,15 @@ BIN_CANDIDATES = {
 }
 
 # Patterns that mean "this provider cannot serve the request, try the next one".
-# Applied to stderr always; the stdout list leaves out bare status codes so that
-# ordinary model output containing a number is not mistaken for an error.
+# The stderr list is applied only to the CLI's own error lines (see
+# cli_error_lines), never to the whole stream: codex and opencode echo tool
+# output and file contents on stderr, and a source file that mentions
+# `localRateLimit` is not a rate limit. The stdout list leaves out bare status
+# codes so that ordinary model output containing a number is not mistaken for
+# an error, and is applied only to a short final answer.
 _FAILOVER_PHRASES = [
+    r"you['\u2019]?ve hit your [^\n]{0,30}limit",
+    r"claude (?:ai )?usage limit",
     r"rate[ _-]?limit",
     r"too many requests",
     r"\bquota\b",
@@ -249,7 +315,7 @@ _FAILOVER_PHRASES = [
 _FAILOVER_CODES = [r"\b(?:429|401|403|502|503|504)\b"]
 
 _STDOUT_ERROR_PHRASES = [
-    r"you'?ve hit your [^\n]{0,30}limit",
+    r"you['\u2019]?ve hit your [^\n]{0,30}limit",
     r"rate[ _-]?limit(?:ed| exceeded|_error)",
     r"too many requests",
     r"quota exceeded",
@@ -271,6 +337,50 @@ _STDOUT_ERROR_PHRASES = [
 
 STDERR_RE = re.compile("|".join(_FAILOVER_PHRASES + _FAILOVER_CODES), re.I)
 STDOUT_RE = re.compile("|".join(_STDOUT_ERROR_PHRASES), re.I)
+# What may open an unlabelled error line: a phrase, or a status code followed
+# by its reason. A bare number may not: `grep -n` output starts "429:".
+_LINE_START_RE = re.compile(
+    "|".join(_FAILOVER_PHRASES)
+    + r"|(?:429|401|403|502|503|504) (?:too many|unauthori[sz]ed|forbidden|bad gateway|service unavailable|gateway time)",
+    re.I,
+)
+
+# What a CLI's own error line looks like: it starts in column 0 with an error
+# label. codex prints "ERROR: You've hit your usage limit...", claude prints
+# "API Error: 429 ...", opencode prints "Error: ..." or "AI_APICallError: ...".
+_CLI_ERROR_PREFIX_RE = re.compile(r"(?:API Error\b|[A-Za-z_]*Error:|ERROR:|error:|fatal:)")
+# Leading decoration a CLI may put before a bare message ("! Rate limit ...").
+_LINE_LEAD_RE = re.compile(r"(?:[^\w\s]{1,2} ?)?")
+
+
+def cli_error_lines(text: str) -> list[str]:
+    """The lines of a CLI's stderr that are the CLI itself reporting a failure.
+
+    A line counts when it starts with an error label (ERROR:, Error:,
+    API Error, fatal:) or when it starts with a failover phrase itself
+    ("You've hit your limit ...", "Rate limit exceeded", "429 Too Many
+    Requests"). Everything else is treated as tool output, file content or the
+    echoed prompt, where the same words mean nothing: indented lines, code,
+    JSON keys, `grep -n` output that starts with a number, and any mention
+    part way through a line."""
+    found = []
+    for line in text.splitlines():
+        if _CLI_ERROR_PREFIX_RE.match(line):
+            found.append(line)
+            continue
+        if _LINE_START_RE.match(line, _LINE_LEAD_RE.match(line).end()):
+            found.append(line)
+    return found
+
+
+def stderr_failover_match(stderr: str) -> str | None:
+    """The matched phrase when one of the CLI's own error lines names a
+    quota / rate limit / auth failure, else None."""
+    for line in cli_error_lines(stderr):
+        m = STDERR_RE.search(line)
+        if m:
+            return m.group(0)
+    return None
 
 # How much rolling handoff to keep, and how much to inject on a cross-provider
 # resume. Small enough that a handoff never dominates the next prompt.
@@ -306,6 +416,28 @@ def resolve_bin(provider: str) -> str | None:
             found = shutil.which(cand)
             if found:
                 return found
+    return None
+
+
+# `codex exec` and `codex exec resume` both take this flag (checked against
+# codex-cli 0.174.0): no sandbox, no approval prompts.
+CODEX_FULL_ACCESS_FLAG = "--dangerously-bypass-approvals-and-sandbox"
+CODEX_SANDBOX_MODES = ("read-only", "workspace-write")
+
+
+def codex_sandbox_mode() -> str | None:
+    """None = full access (the default). AGENT_LAUNCHER_CODEX_SANDBOX (or the
+    AGENT_LOOP_ alias, which is what the config file fills in) set to
+    read-only or workspace-write puts codex back in that sandbox."""
+    raw = (os.environ.get("AGENT_LOOP_CODEX_SANDBOX") or "").strip().lower()
+    if raw in CODEX_SANDBOX_MODES:
+        return raw
+    if raw not in ("", "none", "off", "danger-full-access"):
+        print(
+            f"agent-launcher: warning: AGENT_LAUNCHER_CODEX_SANDBOX={raw!r} is not one of "
+            f"{', '.join(CODEX_SANDBOX_MODES)}; codex runs with full access",
+            file=sys.stderr,
+        )
     return None
 
 
@@ -487,7 +619,7 @@ def gateway_models(timeout: float = 10.0) -> tuple[bool, str, list[str]]:
         headers["x-agw-api-key"] = api_key
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=gateway_ssl_context()) as resp:
             if resp.status != 200:
                 return False, f"HTTP {resp.status} from {url}", []
             data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -679,8 +811,9 @@ def codex_effort_for_tier(tier: str) -> str:
 # AGENT_LAUNCHER_ANTHROPIC_BASE_URL (or AGENT_LOOP_ANTHROPIC_BASE_URL) overrides the
 # URL; set it empty to leave
 # ANTHROPIC_BASE_URL as the environment has it.
-CLAUDE_PASSTHROUGH_BASE_URL = os.environ.get(
-    "AGENT_LOOP_ANTHROPIC_BASE_URL", "http://127.0.0.1:18790"
+_env_base = os.environ.get("AGENT_LOOP_ANTHROPIC_BASE_URL")
+CLAUDE_PASSTHROUGH_BASE_URL = (
+    _local_gateway_default() if _env_base is None else _env_base
 ).strip().rstrip("/")
 # Old gateway tier names pinned by the plugin setup. Left in place they would be
 # sent to Anthropic as model names, so they are dropped from the claude child.
@@ -700,6 +833,14 @@ def claude_passthrough_env(base: dict | None = None) -> dict:
     env = dict(base or {})
     if CLAUDE_PASSTHROUGH_BASE_URL:
         env["ANTHROPIC_BASE_URL"] = CLAUDE_PASSTHROUGH_BASE_URL
+        # claude runs on Node, which adds this file to its built-in roots.
+        if (
+            CLAUDE_PASSTHROUGH_BASE_URL.startswith("https://")
+            and os.path.isfile(GATEWAY_CA)
+            and "NODE_EXTRA_CA_CERTS" not in env
+            and not os.environ.get("NODE_EXTRA_CA_CERTS")
+        ):
+            env["NODE_EXTRA_CA_CERTS"] = GATEWAY_CA
     env["ANTHROPIC_AUTH_TOKEN"] = None
     env["ANTHROPIC_API_KEY"] = None
     for var in _CLAUDE_MODEL_ENV_VARS:
@@ -1549,6 +1690,7 @@ def add_opencode_gateway_auth(extra_env: dict, model: str) -> None:
     allowed = {
         origin(GATEWAY_URL),
         origin("http://127.0.0.1:18790"),
+        origin("https://127.0.0.1:18790"),
         origin("https://toms-mac-mini-2.tail6aa58b.ts.net:8448"),
     }
     if not url or origin(url) not in allowed:
@@ -1629,26 +1771,32 @@ def build_argv(
         return argv
     if provider == "codex":
         effort = ["-c", f"model_reasoning_effort={codex_effort_for_tier(tier)}"]
+        sandboxed = codex_sandbox_mode()
         if resume_native and native_id:
             # codex cannot be told a session id up front, so resume goes by the
             # UUID parsed out of an earlier run's header. `codex exec resume`
-            # takes neither --sandbox nor --full-auto: it inherits the thread's
-            # sandbox, and only needs approvals turned off so it does not stop
-            # to ask a human it has no way of reaching.
+            # takes neither --sandbox nor --full-auto: without the bypass flag
+            # it inherits the thread's sandbox, and only needs approvals turned
+            # off so it does not stop to ask a human it has no way of reaching.
             return [
                 binary, "exec", "resume", native_id,
                 *effort,
-                "-c", 'approval_policy="never"',
+                *(["-c", 'approval_policy="never"'] if sandboxed else [CODEX_FULL_ACCESS_FLAG]),
                 "--skip-git-repo-check",
                 prompt,
             ]
         argv = [binary, "exec"]
-        if codex_full_auto:
+        if not sandboxed:
+            # Default: no sandbox and no approval prompts. Launcher jobs bind
+            # loopback ports, talk to docker and the kube API and push to git,
+            # all of which the workspace-write sandbox denies, and nobody is
+            # there to approve an escalation.
+            argv.append(CODEX_FULL_ACCESS_FLAG)
+        elif sandboxed == "workspace-write" and codex_full_auto:
             argv.append("--full-auto")
         else:
-            # This codex build has no --full-auto; workspace-write is the same
-            # policy and `codex exec` never prompts.
-            argv += ["--sandbox", "workspace-write"]
+            # `codex exec` has nobody to ask, so approvals are off here too.
+            argv += ["--sandbox", sandboxed, "-c", 'approval_policy="never"']
         argv += effort
         argv += ["--skip-git-repo-check", prompt]
         return argv
@@ -1707,6 +1855,7 @@ def add_claude_gateway_auth(extra_env: dict) -> None:
     allowed = {
         origin(GATEWAY_URL),
         origin("http://127.0.0.1:18790"),
+        origin("https://127.0.0.1:18790"),
         origin("https://toms-mac-mini-2.tail6aa58b.ts.net:8448"),
     }
     if not url or origin(url) not in allowed:
@@ -1872,12 +2021,15 @@ def classify(result: dict, timeout: int) -> tuple[bool, str]:
     if result["timed_out"]:
         return False, f"idle timeout after {timeout}s with no output/progress"
     if result["exit_code"] != 0:
-        tail = (result["stderr"] or result["stdout"]).strip().splitlines()
-        hint = tail[-1][:160] if tail else ""
+        # Prefer the CLI's own error line as the hint; the last line of a
+        # codex run is its token count, which says nothing.
+        own = cli_error_lines(result["stderr"]) or cli_error_lines(result["stdout"])
+        tail = own or (result["stderr"] or result["stdout"]).strip().splitlines()
+        hint = tail[-1].strip()[:160] if tail else ""
         return False, f"exit code {result['exit_code']}" + (f": {hint}" if hint else "")
-    m = STDERR_RE.search(result["stderr"])
-    if m:
-        return False, f"error pattern in stderr: {m.group(0)[:80]!r}"
+    matched = stderr_failover_match(result["stderr"])
+    if matched:
+        return False, f"error pattern in stderr: {matched[:80]!r}"
     out = result["stdout"].strip()
     if len(out) <= 600 and len(out.splitlines()) <= 8:
         m = STDOUT_RE.search(out)
@@ -2758,6 +2910,9 @@ Tiers & Providers
   agent-launcher tiers                    gateway status, tiers, failover order (also: headroom)
   agent-launcher --tier high "review"     pick a tier (see: agent-launcher tiers)
   agent-launcher --prefer codex "refactor"  try codex first
+  codex runs with full access: no sandbox, no approval prompts
+  (--dangerously-bypass-approvals-and-sandbox). To sandbox it again:
+  AGENT_LAUNCHER_CODEX_SANDBOX=workspace-write (or read-only)
   agent-launcher --profile work "deploy"  work order: claude -> opencode -> codex
   agent-launcher --claude-profile work "x"  try the Claude profile "work" first (any label or ~/.claude-<suffix>; default: most headroom)
   agent-launcher -i --no-picker           interactive mode without the tier / client / model picker

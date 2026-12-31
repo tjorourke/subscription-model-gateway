@@ -207,9 +207,15 @@ fi
 want='200|401'
 if grep -Eq '^[[:space:]]*mode: strict[[:space:]]*$' "$live"; then want='401'; fi
 for ((attempt=0; attempt<30; attempt++)); do
-  code="$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 2 http://127.0.0.1:18790/v1/models || true)"
+  # The model port may serve TLS with the gateway's local CA; try that first, then plain HTTP.
+  url=https://127.0.0.1:18790
+  code="$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 2 --cacert "$HOME/.config/agentgateway/tls/ca.crt" "$url/v1/models" 2>/dev/null || true)"
+  if [[ ! "$code" =~ ^($want)$ ]]; then
+    url=http://127.0.0.1:18790
+    code="$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 2 "$url/v1/models" || true)"
+  fi
   if [[ "$code" =~ ^($want)$ ]]; then
-    echo "agentgateway is ready on http://127.0.0.1:18790 (HTTP $code)"
+    echo "agentgateway is ready on $url (HTTP $code)"
     exit 0
   fi
   sleep 1

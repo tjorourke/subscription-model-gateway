@@ -45,6 +45,7 @@ This prints the gateway status, the tiers it serves, the failover order, the bin
 | `AGENT_LOOP_OPENCODE_MODEL` | detected | Model passed to `opencode`, as `provider/tier`. Without it the provider is taken from your opencode config, preferring `agentgateway`. |
 | `AGENT_LOOP_CLAUDE_PROFILE` | unset | Claude profile to try first. Same values as `--claude-profile`. |
 | `AGENT_LOOP_ANTHROPIC_BASE_URL` | `http://127.0.0.1:18790` | `ANTHROPIC_BASE_URL` for claude launches. Empty leaves the environment unchanged. |
+| `AGENT_LOOP_CODEX_SANDBOX` | unset (full access) | Set to `workspace-write` or `read-only` to put codex back in a sandbox. See [Codex access](#codex-access). |
 | `AGENT_LOOP_CALLER` | unset | Caller name used when neither `--caller` nor a notify bot is given. |
 
 Other optional variables: `AGENT_LOOP_CONFIG` (path of the config file), `AGENT_LOOP_GATEWAY_CONFIG` (a gateway config file to read tier names from when the gateway is down), `AGENT_LOOP_TIERS` (comma-separated tier list), `AGENT_LOOP_OTLP_ENDPOINT` (or the standard `OTEL_EXPORTER_OTLP_*` variables, for advisor traces) and `AGENT_LOOP_NOTIFY_URL` (webhook for `--plan-preview`; nothing is posted unless it is set).
@@ -109,6 +110,23 @@ All Claude profiles are tried before the other CLIs. They are ordered by remaini
 If Agentic Spend is unreachable the script carries on with the local readings and then discovery order. It never stops because of it.
 
 The `opencode` step calls the gateway tier you pick (default `medium`). The gateway can route that tier to backends such as `gemini-web` and `grok-web`, according to its own config. `--tier` chooses the tier, including `grok` where the gateway offers it. agent-launcher does not call `gemini-web` or `grok-web` directly.
+
+### What counts as a failure
+
+A step fails over when the CLI:
+
+- exits non-zero;
+- prints nothing, and makes no session progress, for `--timeout` seconds (900 by default);
+- exits zero with an empty answer;
+- exits zero but one of its own error lines names a quota, rate limit, auth or upstream failure.
+
+An error line is a line on stderr that starts in the first column with an error label (`ERROR:`, `Error:`, `API Error`, `fatal:`) or with the message itself (`You've hit your usage limit`, `Rate limit exceeded`, `429 Too Many Requests`). Nothing else on stderr is checked. Codex and opencode print tool output and file contents there, so a source file that mentions `localRateLimit` does not fail the step. A short final answer on stdout is still checked for limit and login messages, because `claude -p` reports them there.
+
+## Codex access
+
+One-shot codex runs get full access: no sandbox and no approval prompts. agent-launcher passes `--dangerously-bypass-approvals-and-sandbox` to `codex exec` and `codex exec resume` (checked against codex-cli 0.174.0). In the `workspace-write` sandbox codex cannot bind a loopback port, reach docker or the Kubernetes API, or resolve a git remote, and in a launcher job nobody is there to approve an escalation.
+
+This means codex can read and change anything your user can, the same as the claude step, which runs with `--permission-mode bypassPermissions`. To sandbox codex again, set `AGENT_LAUNCHER_CODEX_SANDBOX=workspace-write` (or `read-only`) in the environment or the config file. Approval prompts stay off in that mode too. Interactive codex sessions (`-i`) are not changed and use your own codex settings.
 
 ## Interactive picker
 

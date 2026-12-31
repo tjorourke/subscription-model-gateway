@@ -19,6 +19,13 @@ bridge="${BRIDGE_URL:-http://127.0.0.1:18780}"
 ts_gateway="${SMOKE_TAILSCALE_GATEWAY_URL:-}"
 ts_ui="${SMOKE_TAILSCALE_UI_URL:-}"
 local_gateway="http://127.0.0.1:18790"
+# The local model port serves TLS when the gateway has a local CA (~/.config/agentgateway/tls).
+local_ca="$HOME/.config/agentgateway/tls/ca.crt"
+if [ -f "$local_ca" ] && curl -sS -o /dev/null --max-time 5 --cacert "$local_ca" https://127.0.0.1:18790/v1/models 2>/dev/null; then
+  local_gateway="https://127.0.0.1:18790"
+fi
+# curl_ca <url>: prints the --cacert option for a call to the local TLS listener, else nothing.
+curl_ca() { case "$*" in *"https://127.0.0.1:"*) printf -- '--cacert\n%s\n' "$local_ca";; esac; }
 local_ui="http://127.0.0.1:18791"
 timeout="${SMOKE_TIMEOUT:-180}"
 prompt="Reply with OK"
@@ -65,7 +72,8 @@ skip() { skipped=$((skipped + 1)); echo "SKIP  $1"; }
 http_code() {
   local code
   : > "$body"
-  code="$(curl -sS -o "$body" -w '%{http_code}' --max-time "$timeout" "$@" 2>/dev/null)" || true
+  local ca=(); while IFS= read -r x; do ca+=("$x"); done < <(curl_ca "$@")
+  code="$(curl -sS -o "$body" -w '%{http_code}' --max-time "$timeout" ${ca[@]+"${ca[@]}"} "$@" 2>/dev/null)" || true
   echo "${code:-000}"
 }
 
@@ -160,7 +168,8 @@ check_profile_chat() {
 }
 
 reachable() {
-  curl -sS -o /dev/null --connect-timeout 5 --max-time 15 "$1" 2>/dev/null
+  local ca=(); while IFS= read -r x; do ca+=("$x"); done < <(curl_ca "$1")
+  curl -sS -o /dev/null --connect-timeout 5 --max-time 15 ${ca[@]+"${ca[@]}"} "$1" 2>/dev/null
 }
 
 # --- 1. Each backend through the bridge directly -------------------------------
